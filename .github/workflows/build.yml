@@ -2,9 +2,9 @@
 # The source of truth is apps/desktop/release/build.yml in the private repository agentic-office;
 # a change there is copied to folio-releases by hand (apps/desktop/README.md, "How a version is made").
 #
-# Builds Folio for Windows and for Mac (one universal app, Apple silicon and Intel) from the
+# Builds Ambo for Windows and for Mac (one universal app, Apple silicon and Intel) from the
 # private source, and publishes both as one release: v<version> with the installers, the updates
-# and latest.json, which every installed Folio reads. It runs here, in a public repository,
+# and latest.json, which every installed Ambo reads. It runs here, in a public repository,
 # because Actions minutes of public repositories are free (Mac minutes count ten times in a
 # private one).
 #
@@ -21,7 +21,7 @@
 # Secrets of this repository:
 #   FOLIO_SOURCE_TOKEN         fine-grained token that may read agentic-office (Contents: read)
 #   TAURI_SIGNING_PRIVATE_KEY  the private half of the update key (public half in tauri.conf.json)
-name: Build and publish Folio
+name: Build and publish Ambo
 
 on:
   repository_dispatch:
@@ -34,20 +34,25 @@ on:
       version:
         description: Version, higher than the newest release (like 0.1.57)
         required: true
+      test_only:
+        description: Only build for Windows and run the migration test; publish nothing (a branch can be tried this way)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 # one build at a time; a newer one waits (only the newest waiting one is kept)
 concurrency:
-  group: folio-build
+  group: folio-build${{ inputs.test_only && '-test' || '' }}
   cancel-in-progress: false
 
 env:
   SOURCE_REPO: lucasjansportbrewcold/agentic-office
   FOLIO_SHA: ${{ github.event.client_payload.sha || inputs.sha }}
   FOLIO_VERSION: ${{ github.event.client_payload.version || inputs.version }}
-  PUBLISH: 'true'
+  PUBLISH: ${{ inputs.test_only && 'false' || 'true' }}
+  AMBO_RELEASE_NAMES: '1'
 
 jobs:
   check:
@@ -58,7 +63,7 @@ jobs:
         run: |
           [[ "$FOLIO_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::not a commit: $FOLIO_SHA"; exit 1; }
           [[ "$FOLIO_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version: $FOLIO_VERSION"; exit 1; }
-          echo "Folio $FOLIO_VERSION from $FOLIO_SHA"
+          echo "Ambo $FOLIO_VERSION from $FOLIO_SHA"
 
   windows:
     needs: check
@@ -121,7 +126,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: folio-windows
+          name: ambo-windows
           path: |
             apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe
             apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe.sig
@@ -130,6 +135,7 @@ jobs:
 
   macos:
     needs: check
+    if: ${{ !inputs.test_only }}
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -201,15 +207,69 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: folio-macos
+          name: ambo-macos
           path: apps/desktop/dist/macos/
           if-no-files-found: error
           retention-days: 3
 
-  # one release with what was built; a Mac build that failed does not hold back Windows
+  # An installed Folio (and later Ambo) must come through the update: on a clean Windows machine
+  # install the last Folio release, make documents with saved versions and shortcuts, then run
+  # this build's installer exactly as the updater starts it, once with an AI tool's bridge holding
+  # the old data folder (apps/desktop/scripts/test-folio-to-ambo.ps1, docs/ambo-rename.md §7).
+  # Nothing is published when it fails. A commit without the script (older than the rename)
+  # passes this job.
+  migration:
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        bridge: [false, true]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.FOLIO_SHA }}
+          token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: apps/desktop/scripts/test-folio-to-ambo.ps1
+          sparse-checkout-cone-mode: false
+          path: source
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ambo-windows
+          path: setup
+          merge-multiple: true
+
+      - name: Update an installed Folio to this build
+        shell: powershell
+        env:
+          AMBO_MIGRATION_TEST_ACCOUNT: '1'
+        run: |
+          $script = 'source\apps\desktop\scripts\test-folio-to-ambo.ps1'
+          if (-not (Test-Path $script)) { Write-Host 'no migration test in this commit'; exit 0 }
+          $setup = Get-ChildItem setup -Filter '*_x64-setup.exe' | Select-Object -First 1
+          $results = "migration-results"
+          if ('${{ matrix.bridge }}' -eq 'true') { & $script -AmboSetup $setup.FullName -Results $results -WithBridge } else { & $script -AmboSetup $setup.FullName -Results $results }
+          $code = $LASTEXITCODE
+          Get-Content "$results\summary.txt"
+          exit $code
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: migration-results-bridge-${{ matrix.bridge }}
+          path: migration-results
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # one release with what was built; a Mac build that failed does not hold back Windows, a failed
+  # migration test does
   publish:
-    needs: [windows, macos]
-    if: always() && needs.windows.result == 'success'
+    needs: [windows, macos, migration]
+    if: always() && !inputs.test_only && needs.windows.result == 'success' && needs.migration.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -228,7 +288,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: folio-*
+          pattern: ambo-*
           path: out
           merge-multiple: true
 
@@ -238,15 +298,23 @@ jobs:
         run: |
           node source/apps/desktop/scripts/release.mjs manifest out
           cd out
-          mac="no Mac version this time (its build failed)"
-          if ls *.dmg >/dev/null 2>&1; then
-            cp Folio_*_universal.dmg Folio-macOS.dmg
-            mac="**Mac** (Apple silicon and Intel): Folio-macOS.dmg"
-          fi
-          cp *-setup.exe Folio-Windows-setup.exe
-          # the files people download, and the files the installed apps update from
           shopt -s nullglob
-          files=(*-setup.exe *.dmg *.app.tar.gz latest.json)
-          printf '%s\n' "Folio $FOLIO_VERSION. An installed Folio updates itself. For a first install:" "" \
-            "- **Windows**: Folio-Windows-setup.exe" "- $mac" > notes.md
-          gh release create "v$FOLIO_VERSION" "${files[@]}" --repo "$GITHUB_REPOSITORY" --title "Folio $FOLIO_VERSION" --notes-file notes.md
+          # the versioned files are Ambo_<v>_* since 6 Dec 2026 and Folio_<v>_* in a build of an
+          # older commit (docs/ambo-rename.md §5); the downloads are the Ambo names plus Folio
+          # copies for old links
+          setup=(Ambo_*_x64-setup.exe); [ ${#setup[@]} -gt 0 ] || setup=(Folio_*_x64-setup.exe)
+          dmg=(Ambo_*_universal.dmg); [ ${#dmg[@]} -gt 0 ] || dmg=(Folio_*_universal.dmg)
+          update=(Ambo_*_universal.app.tar.gz); [ ${#update[@]} -gt 0 ] || update=(Folio_*_universal.app.tar.gz)
+          cp "${setup[0]}" Ambo-Windows-setup.exe
+          cp "${setup[0]}" Folio-Windows-setup.exe
+          files=("${setup[0]}" "${update[@]}" latest.json Ambo-Windows-setup.exe Folio-Windows-setup.exe)
+          mac="no Mac version this time (its build failed)"
+          if [ ${#dmg[@]} -gt 0 ]; then
+            cp "${dmg[0]}" Ambo-macOS.dmg
+            cp "${dmg[0]}" Folio-macOS.dmg
+            files+=("${dmg[0]}" Ambo-macOS.dmg Folio-macOS.dmg)
+            mac="**Mac** (Apple silicon and Intel): Ambo-macOS.dmg"
+          fi
+          printf '%s\n' "Ambo $FOLIO_VERSION. An installed Ambo (or Folio) updates itself. For a first install:" "" \
+            "- **Windows**: Ambo-Windows-setup.exe" "- $mac" "" "(Folio-Windows-setup.exe and Folio-macOS.dmg are the same files, for old links.)" > notes.md
+          gh release create "v$FOLIO_VERSION" "${files[@]}" --repo "$GITHUB_REPOSITORY" --title "Ambo $FOLIO_VERSION" --notes-file notes.md
