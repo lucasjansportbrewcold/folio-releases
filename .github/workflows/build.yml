@@ -243,6 +243,14 @@ jobs:
           path: setup
           merge-multiple: true
 
+      # the last Folio to update from: kept as a release of the private source repository, because
+      # the public releases of Folio carry its source and were taken down
+      - name: Get the last Folio installer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+        run: gh release download test-baseline-folio --repo "$SOURCE_REPO" --pattern '*.exe' --dir baseline
+
       - name: Update an installed Folio to this build
         shell: powershell
         env:
@@ -252,7 +260,8 @@ jobs:
           if (-not (Test-Path $script)) { Write-Host 'no migration test in this commit'; exit 0 }
           $setup = Get-ChildItem setup -Filter '*_x64-setup.exe' | Select-Object -First 1
           $results = "migration-results"
-          if ('${{ matrix.bridge }}' -eq 'true') { & $script -AmboSetup $setup.FullName -Results $results -WithBridge } else { & $script -AmboSetup $setup.FullName -Results $results }
+          $folio = Get-ChildItem baseline -Filter '*.exe' | Select-Object -First 1
+          if ('${{ matrix.bridge }}' -eq 'true') { & $script -FolioSetup $folio.FullName -AmboSetup $setup.FullName -Results $results -WithBridge } else { & $script -FolioSetup $folio.FullName -AmboSetup $setup.FullName -Results $results }
           $code = $LASTEXITCODE
           Get-Content "$results\summary.txt"
           exit $code
