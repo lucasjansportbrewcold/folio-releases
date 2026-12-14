@@ -146,6 +146,24 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+      # a test build older than the published version: "Update now" in the native window installs
+      # the published one and Ambo opens again (any other build skips it)
+      - name: Update from inside the native window
+        shell: powershell
+        run: |
+          if (-not (Test-Path apps/desktop/scripts/test-native-update.ps1)) { Write-Host "no update test in this commit"; exit 0 }
+          $setup = Get-ChildItem apps/desktop/src-tauri/target/release/bundle/nsis -Filter '*_x64-setup.exe' | Select-Object -First 1
+          & apps/desktop/scripts/test-native-update.ps1 -Setup $setup.FullName
+          exit $LASTEXITCODE
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-update-windows
+          path: apps/desktop/dist/native-update
+          if-no-files-found: ignore
+          retention-days: 7
+
   macos:
     needs: check
     if: ${{ !inputs.test_only }}
