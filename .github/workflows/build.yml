@@ -357,4 +357,17 @@ jobs:
           fi
           printf '%s\n' "Ambo $FOLIO_VERSION. An installed Ambo (or Folio) updates itself. For a first install:" "" \
             "- **Windows**: Ambo-Windows-setup.exe" "- $mac" "" "(Folio-Windows-setup.exe and Folio-macOS.dmg are the same files, for old links.)" > notes.md
+          # retry-mac.yml ran the Mac job again: the release is there, for Windows only. Add the
+          # Mac files, and latest.json last, so no Mac is sent to a file that is not there yet.
+          # Only beside the very same Windows build: any other second build of a version goes on to
+          # `release create`, which refuses it (its signature would not fit the published installer)
+          windows='.platforms["windows-x86_64"].signature // ""'
+          released=$(gh release download "v$FOLIO_VERSION" --pattern latest.json --output - --repo "$GITHUB_REPOSITORY" 2>/dev/null | jq -r "$windows" || true)
+          if [ -n "$released" ] && [ "$released" = "$(jq -r "$windows" latest.json)" ]; then
+            if [ ${#dmg[@]} -eq 0 ]; then echo "v$FOLIO_VERSION is out already, and there is still no Mac version"; exit 0; fi
+            gh release upload "v$FOLIO_VERSION" "${update[@]}" "${dmg[0]}" Ambo-macOS.dmg Folio-macOS.dmg --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "v$FOLIO_VERSION" latest.json --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "v$FOLIO_VERSION" --notes-file notes.md --repo "$GITHUB_REPOSITORY"
+            exit 0
+          fi
           gh release create "v$FOLIO_VERSION" "${files[@]}" --repo "$GITHUB_REPOSITORY" --title "Ambo $FOLIO_VERSION" --notes-file notes.md
