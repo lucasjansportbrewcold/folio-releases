@@ -115,6 +115,19 @@ jobs:
           Copy-Item rust/target/release/folio.exe apps/desktop/dist/native/ambo-app.exe
           (Get-Item apps/desktop/dist/native/ambo-app.exe).Length
 
+      # Ambo Drive in File Explorer (docs/ambo-drive.md §12): the Cloud Files helper and the icon
+      # Explorer shows, beside the bundled node.exe, where the server looks for them
+      - name: Build the File Explorer helper
+        shell: pwsh
+        run: |
+          if (-not (Test-Path rust/crates/ambo-cloud/src/windows_impl.rs)) { Write-Host "no File Explorer helper in this commit"; exit 0 }
+          Push-Location rust
+          cargo build --release --locked -p ambo-cloud
+          Pop-Location
+          Copy-Item rust/target/release/ambo-cloud.exe apps/desktop/dist/node/ambo-cloud.exe
+          Copy-Item apps/desktop/src-tauri/icons/icon.ico apps/desktop/dist/node/ambo-drive.ico
+          (Get-Item apps/desktop/dist/node/ambo-cloud.exe).Length
+
       - name: Set the version
         run: node apps/desktop/scripts/release.mjs config
 
