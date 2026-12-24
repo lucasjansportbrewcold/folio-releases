@@ -5,13 +5,15 @@ jobs:
   t:
     runs-on: ubuntu-latest
     timeout-minutes: 8
-    strategy: { fail-fast: false, matrix: { part: [unit, browser, rust-ui], n: [1, 2] } }
+    strategy: { fail-fast: false, matrix: { part: [unit], n: [old, new] } }
     steps:
       - uses: actions/checkout@v4
         with: { repository: lucasjansportbrewcold/agentic-office, ref: claude/project-thread-85qy7j, token: "${{ secrets.FOLIO_SOURCE_TOKEN }}", persist-credentials: false }
       - id: tools
         run: echo "key=$(scripts/cloud/round/tools.sh key ${{ matrix.part }})" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
-        with: { path: ~/round-debs, key: "round-debs-${{ steps.tools.outputs.key }}" }
+        with: { path: ~/round-debs, key: "${{ matrix.n == 'old' && 'round-debs-ubuntu26-20261214.36.1-a27e4f9f3724' || 'none-yet' }}" }
       - run: ls ~/round-debs | sed 's/_.*//' | tr '\n' ' '
       - run: scripts/cloud/round/tools.sh install ${{ matrix.part }} ~/round-debs
+      - run: ls ~/round-debs/*.deb | wc -l; soffice --version
+      - run: sudo apt-get remove -y -qq 'libreoffice*' > /dev/null 2>&1; sudo apt-get autoremove -y -qq > /dev/null 2>&1; scripts/cloud/round/tools.sh install ${{ matrix.part }} ~/round-debs
