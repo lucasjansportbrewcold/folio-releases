@@ -4,11 +4,17 @@
 #
 # agentic-office asks for a version after every merge, but its jobs run on one computer: when that one is
 # busy testing, the request waited up to 45 minutes (24 December 2026), and when it is off, for as long
-# as that lasts. So this looks every five minutes whether main is a source that was built and tested
-# and is not out yet, and asks for it then. Both asking does no harm: build.yml publishes a source once.
+# as that lasts. So this looks too whether main is a source that was built and tested and is not out yet,
+# and asks for it then. Both asking does no harm: build.yml publishes a source once.
+#  - Once a bundle is prepared: every 15 seconds for 40 minutes, because it is merged when its tests are
+#    green, some minutes later.
+#  - And every five minutes, for a bundle that is merged later. GitHub often starts these late.
 name: Publish what was merged
 
 on:
+  workflow_run:
+    workflows: [Build and publish Ambo]
+    types: [completed]
   schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
@@ -18,13 +24,15 @@ permissions:
   actions: read
 
 concurrency:
-  group: folio-watch
+  # the newest watch knows every bundle that was prepared, not only its own. A run that publishes stops none
+  group: folio-watch-${{ github.event_name == 'workflow_run' && !(contains(github.event.workflow_run.display_title, ' prepare ') && github.event.workflow_run.conclusion == 'success') && github.run_id || github.event_name }}
   cancel-in-progress: true
 
 jobs:
   watch:
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'repository_dispatch' && contains(github.event.workflow_run.display_title, ' prepare '))
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 50
     steps:
       - name: Is main ready to be published?
         shell: bash
@@ -32,18 +40,34 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SOURCE_TOKEN: ${{ secrets.FOLIO_SOURCE_TOKEN }}
           SOURCE_REPO: lucasjansportbrewcold/agentic-office
+          MINUTES: ${{ github.event_name == 'workflow_run' && 40 || 0 }}
         run: |
-          sha=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/$SOURCE_REPO/commits/main" --jq .sha)
-          key=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/$SOURCE_REPO/git/trees/$sha" --jq '[.tree[] | select(.path | test("\\.md$|^(docs|briefs|anti-slop|conformance|e2e|out|\\.claude|\\.github)$") | not) | "\(.path) \(.sha)"] | sort | join("\n")' | sha256sum | cut -c1-32)
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest")
-          if jq -r .body <<< "$latest" | grep -qF "<!-- source $key -->"; then echo "main is out"; exit 0; fi
-          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?event=repository_dispatch&per_page=60")
-          if jq -e --arg end " publish $key" 'any(.workflow_runs[]; (.display_title | endswith($end)) and .status != "completed")' <<< "$runs" > /dev/null; then echo "It is being published"; exit 0; fi
-          version=$(jq -r --arg end " prepare $key" '[.workflow_runs[] | select((.display_title | endswith($end)) and .conclusion == "success")][0].display_title // "" | split(" ")[1] // ""' <<< "$runs")
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "main was not prepared: agentic-office asks for it"; exit 0; }
-          newest=$(printf '%s\n' "$version" "$(jq -r '.tag_name | ltrimstr("v")' <<< "$latest")" | sort -V | tail -1)
-          [ "$newest" = "$version" ] || { echo "A newer version is out: agentic-office asks for a new one"; exit 0; }
-          jq -n --arg sha "$sha" --arg version "$version" --arg key "$key" \
-            '{event_type: "folio-build", client_payload: {mode: "publish", sha: $sha, version: $version, key: $key}}' \
-            | gh api "repos/$GITHUB_REPOSITORY/dispatches" --input -
-          echo "Asked for Ambo $version"
+          # 0: main is being published. 1: nothing to do for this commit. 2: GitHub did not answer
+          look() {
+            local key latest runs version newest
+            key=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/$SOURCE_REPO/git/trees/$sha" --jq '[.tree[] | select(.path | test("\\.md$|^(docs|briefs|anti-slop|conformance|e2e|out|\\.claude|\\.github)$") | not) | "\(.path) \(.sha)"] | sort | join("\n")' | sha256sum | cut -c1-32) || return 2
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest") || return 2
+            if jq -r .body <<< "$latest" | grep -qF "<!-- source $key -->"; then echo "${sha:0:9} is out"; return 1; fi
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?event=repository_dispatch&per_page=60") || return 2
+            if jq -e --arg end " publish $key" 'any(.workflow_runs[]; (.display_title | endswith($end)) and .status != "completed")' <<< "$runs" > /dev/null; then echo "${sha:0:9} is being published"; return 0; fi
+            version=$(jq -r --arg end " prepare $key" '[.workflow_runs[] | select((.display_title | endswith($end)) and .conclusion == "success")][0].display_title // "" | split(" ")[1] // ""' <<< "$runs")
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "${sha:0:9} was not prepared: agentic-office asks for it"; return 1; }
+            newest=$(printf '%s\n' "$version" "$(jq -r '.tag_name | ltrimstr("v")' <<< "$latest")" | sort -V | tail -1)
+            [ "$newest" = "$version" ] || { echo "A newer version is out: agentic-office asks for a new one"; return 1; }
+            jq -n --arg sha "$sha" --arg version "$version" --arg key "$key" \
+              '{event_type: "folio-build", client_payload: {mode: "publish", sha: $sha, version: $version, key: $key}}' \
+              | gh api "repos/$GITHUB_REPOSITORY/dispatches" --input - || return 2
+            echo "Asked for Ambo $version"
+          }
+          seen=''
+          while true; do
+            sha=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/$SOURCE_REPO/commits/main" --jq .sha || echo "$seen")
+            if [ -n "$sha" ] && [ "$sha" != "$seen" ]; then
+              seen=$sha
+              result=0; look || result=$?
+              [ $result != 0 ] || break
+              [ $result != 2 ] || seen=''
+            fi
+            [ "$SECONDS" -lt $((MINUTES * 60)) ] || break
+            sleep 15
+          done
