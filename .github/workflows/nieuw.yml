@@ -53,7 +53,7 @@ concurrency:
 
 env:
   SOURCE_REPO: lucasjansportbrewcold/agentic-office
-  FOLIO_SHA: 7f5161e6ea7a4ea51bec092a55cbb3a3f957bc0f
+  FOLIO_SHA: 37513ed899790d1b78c198f60232857d9c45b8d2
   FOLIO_VERSION: 0.1.1
   MODE: ${{ 'test' }}
   # signed in publish, not while building
@@ -72,6 +72,8 @@ jobs:
     outputs:
       ready: ${{ steps.prepared.outputs.ready }}
       run: ${{ steps.prepared.outputs.run }}
+      out: ${{ steps.prepared.outputs.out }}
+      key: ${{ steps.key.outputs.key }}
     steps:
       - name: Check what is asked for
         run: |
@@ -111,6 +113,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           key: ${{ steps.key.outputs.key }}
         run: |
+          # two merges in a row can be the same source (a change to the documentation), and watch.yml can
+          # have asked for this one already
+          if gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .body | grep -qF "<!-- source $key -->"; then
+            echo "This source is out already"; echo "out=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           for _ in $(seq 240); do
             found=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?event=repository_dispatch&per_page=60" \
               --jq "[.workflow_runs[] | select(.head_repository.full_name == \"$GITHUB_REPOSITORY\" and (.display_title | endswith(\" prepare $key\"))) | select(.status != \"completed\" or .conclusion == \"success\")][0] | select(. != null) | \"\(.id) \(.status) \(.display_title)\"")
@@ -133,7 +140,7 @@ jobs:
 
   rust:
     needs: plan
-    if: needs.plan.outputs.run == ''
+    if: needs.plan.outputs.run == '' && needs.plan.outputs.out == ''
     name: rust (${{ matrix.product }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -186,7 +193,7 @@ jobs:
   # The program itself (Tauri): the only one with the version in it
   shell:
     needs: plan
-    if: needs.plan.outputs.ready == ''
+    if: needs.plan.outputs.ready == '' && needs.plan.outputs.out == ''
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -242,7 +249,7 @@ jobs:
   # another system is refused there, and @napi-rs/canvas is Windows' own
   server:
     needs: plan
-    if: needs.plan.outputs.run == ''
+    if: needs.plan.outputs.run == '' && needs.plan.outputs.out == ''
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -278,6 +285,10 @@ jobs:
           if (Test-Path $license) { Copy-Item $license apps/desktop/dist/node/LICENSE }
           apps/desktop/dist/node/node.exe --version
 
+      # the icon File Explorer shows for Ambo Drive, beside its helper (docs/ambo-drive.md §12)
+      - name: Add the icon of Ambo Drive
+        run: cp apps/desktop/src-tauri/icons/icon.ico apps/desktop/dist/node/ambo-drive.ico
+
       - name: Check that the bundled server runs with it
         run: node apps/desktop/scripts/smoke.mjs apps/desktop/dist/node/node.exe
 
@@ -307,11 +318,10 @@ jobs:
           token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
           persist-credentials: false
 
-      - name: What is packed already
+      - name: NSIS
         uses: actions/cache@v4
         with:
-          path: |
-            ~/ambo-nsis
+          path: ~/ambo-nsis
           key: nsis-3.13-${{ hashFiles('apps/desktop/release/windows/packed.patch') }}
 
       - uses: actions/download-artifact@v4
@@ -334,7 +344,7 @@ jobs:
 
       - name: Put the installer together
         run: |
-          command -v scons unzip 7z || { sudo apt-get update -qq; sudo apt-get install -y -qq scons unzip p7zip-full > /dev/null; }
+          { command -v scons && command -v unzip && command -v 7z; } || { sudo apt-get update -qq; sudo apt-get install -y -qq scons unzip p7zip-full > /dev/null; }
           cp -r parts/parts/. apps/desktop/dist/
           mkdir -p packed && mv parts/packed/* packed/
           node apps/desktop/scripts/release.mjs config
