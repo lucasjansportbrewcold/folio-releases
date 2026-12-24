@@ -50,8 +50,9 @@ jobs:
   macos:
     needs: check
     runs-on: ${{ github.event.client_payload.intel && 'macos-15-intel' || 'macos-latest' }}
-    # From nothing it takes 35 minutes to an hour, and it grows with the Rust code
-    timeout-minutes: 120
+    # From nothing the Rust programs take 45 minutes for each kind of Mac, one after the other (24 December
+    # 2026), and the app itself 7
+    timeout-minutes: 180
     permissions:
       actions: read
       contents: read
