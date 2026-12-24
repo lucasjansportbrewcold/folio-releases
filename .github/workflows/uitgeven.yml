@@ -37,7 +37,7 @@
 #   TAURI_SIGNING_PRIVATE_KEY  the private half of the update key (public half in tauri.conf.json)
 name: Trial publish
 # publish looks for the prepare run of the same key by this name
-run-name: Ambo 0.1.901 ${{ 'publish' }} 3b06bd4e1b4a0f677caf7a78130def1e
+run-name: Ambo 0.1.911 ${{ 'publish' }} 9b0a84041fa4b953d3572361bb6460dd
 
 on:
   push:
@@ -54,8 +54,8 @@ concurrency:
 
 env:
   SOURCE_REPO: lucasjansportbrewcold/agentic-office
-  FOLIO_SHA: 3b0c43e095be64f5e3db9e477d7d4dcd114b398a
-  FOLIO_VERSION: 0.1.901
+  FOLIO_SHA: 125f47678b74ed58079cb9afde92f6905dce02a3
+  FOLIO_VERSION: 0.1.911
   MODE: ${{ 'publish' }}
   # signed in publish, not while building
   PUBLISH: 'false'
@@ -97,7 +97,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.FOLIO_SOURCE_TOKEN }}
-          ASKED: 3b06bd4e1b4a0f677caf7a78130def1e
+          ASKED: 9b0a84041fa4b953d3572361bb6460dd
         run: |
           key=$(gh api "repos/$SOURCE_REPO/git/trees/$FOLIO_SHA" --jq '[.tree[] | select(.path | test("\\.md$|^(docs|briefs|anti-slop|conformance|e2e|out|\\.claude|\\.github)$") | not) | "\(.path) \(.sha)"] | sort | join("\n")' | sha256sum | cut -c1-32)
           echo "The key of this source: $key"
@@ -245,6 +245,33 @@ jobs:
         with:
           path: ${{ runner.temp }}/cache/restored
           key: sealed-${{ matrix.product }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # GitHub keeps 10 GB for all caches of this repository together and drops the oldest, also those of
+  # the test rounds (round.yml). One set of these is 3 GB, so only the newest of each program stays
+  tidy:
+    needs: [rust, shell]
+    if: ${{ !cancelled() && needs.shell.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      actions: write
+    steps:
+      - name: Drop what older builds compiled
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # a trial on a branch leaves the caches of main alone; main also drops those of trials
+          gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=sealed-&per_page=100&sort=created_at&direction=desc" \
+            --jq '.actions_caches[] | "\(.id) \(.ref) \(.key) \(.size_in_bytes)"' > caches
+          declare -A kept
+          while read -r id ref key size; do
+            product=$(cut -d- -f2 <<< "$key")
+            if [ "$ref" = "$GITHUB_REF" ] && [ -z "${kept[$product]:-}" ]; then kept[$product]=1; echo "kept $key ($((size / 1000000)) MB)"; continue; fi
+            [ "$ref" = "$GITHUB_REF" ] || [ "$GITHUB_REF" = refs/heads/main ] || continue
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" && echo "dropped $key ($((size / 1000000)) MB)"
+          done < caches
 
   # What Node runs, with Node itself. On Windows: V8's compiled code (folio-main.cache) made on
   # another system is refused there, and @napi-rs/canvas is Windows' own
@@ -452,10 +479,10 @@ jobs:
       group: folio-publish
       cancel-in-progress: false
     permissions:
-      contents: write   # the release, and the start of mac.yml
+      contents: read   # the release, and the start of mac.yml
       actions: read
     env:
-      VERSION: ${{ needs.plan.outputs.ready || '0.1.901' }}
+      VERSION: ${{ needs.plan.outputs.ready || '0.1.911' }}
     steps:
       # only what is needed here, not the source
       - uses: actions/checkout@v4
@@ -514,5 +541,5 @@ jobs:
           printf '%s\n' "Ambo $VERSION. An installed Ambo (or Folio) updates itself. For a first install:" "" \
             "- **Windows**: Ambo-Windows-setup.exe" "- The Mac version follows (Ambo-macOS.dmg)" "" "(Folio-Windows-setup.exe is the same file, for old links.)" "" "<!-- source ${{ needs.plan.outputs.key }} -->" > notes.md
           # refuses a version that is there already
-          cat latest.json; gh release create --draft "v$VERSION" "Ambo_${VERSION}_x64-setup.exe" latest.json Ambo-Windows-setup.exe Folio-Windows-setup.exe \
+          cat latest.json; echo NOT PUBLISHED "v$VERSION" "Ambo_${VERSION}_x64-setup.exe" latest.json Ambo-Windows-setup.exe Folio-Windows-setup.exe \
             --repo "$GITHUB_REPOSITORY" --title "Ambo $VERSION" --notes-file notes.md
