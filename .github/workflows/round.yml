@@ -17,7 +17,7 @@
 #    (age, ML-KEM-768 with X25519), whose other half is not on GitHub;
 #  - it starts only from someone who may write to this repository; there is no pull_request trigger.
 name: Test round trial
-run-name: Round 920b8f36cf28521dc3bc901ab39942120c449976
+run-name: Round 95678b635e6d5813dad1a148f2533ecca0821a70
 
 on:
   push:
@@ -27,12 +27,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: round-six
+  group: round-seven
   cancel-in-progress: true
 
 env:
   SOURCE_REPO: lucasjansportbrewcold/agentic-office
-  ROUND_SHA: 920b8f36cf28521dc3bc901ab39942120c449976
+  ROUND_SHA: 95678b635e6d5813dad1a148f2533ecca0821a70
   # the scripts of the round come from main, so a commit cannot change how it is judged
   ROUND_TOOL: claude/project-thread-85qy7j
   TOOL: .round/tool
