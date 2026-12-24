@@ -16,8 +16,5 @@ jobs:
           echo "any=${key%-*}-" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         with: { path: ~/round-debs, key: "round-debs-${{ steps.tools.outputs.key }}", restore-keys: "round-debs-${{ steps.tools.outputs.any }}" }
-      - run: |
-          sudo apt-get install -y --no-install-recommends --print-uris ~/round-debs/*.deb < /dev/null | grep "^'" | grep -v "^'file" | head -20 || true
-          time sudo DEBIAN_FRONTEND=noninteractive timeout -k 5 100 apt-get install -y --no-install-recommends -o Debug::Acquire::http=1 -o Debug::pkgAcquire=1 ~/round-debs/*.deb < /dev/null > out.txt 2>&1 &
-          sleep 30; ps -eo pid,etimes,stat,wchan:20,args | grep -E "apt|dpkg|debconf|unattended|needrestart" | grep -v grep | cut -c1-200; tail -c 600 out.txt
-          wait; echo; echo END; wc -l out.txt
+      - run: time scripts/cloud/round/tools.sh install unit ~/round-debs
+      - run: xmllint --version 2>&1 | head -1; soffice --version
