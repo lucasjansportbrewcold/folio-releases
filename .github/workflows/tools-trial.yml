@@ -1,0 +1,17 @@
+name: Tools trial
+on: { push: { branches: [claude/testronde-proef], paths: [.github/workflows/tools-trial.yml] } }
+permissions: { contents: read }
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy: { fail-fast: false, matrix: { part: [unit, browser, rust-ui], n: [1, 2] } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: lucasjansportbrewcold/agentic-office, ref: claude/project-thread-85qy7j, token: "${{ secrets.FOLIO_SOURCE_TOKEN }}", persist-credentials: false }
+      - id: tools
+        run: echo "key=$(scripts/cloud/round/tools.sh key ${{ matrix.part }})" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        with: { path: ~/round-debs, key: "round-debs-${{ steps.tools.outputs.key }}" }
+      - run: ls ~/round-debs | sed 's/_.*//' | tr '\n' ' '
+      - run: scripts/cloud/round/tools.sh install ${{ matrix.part }} ~/round-debs
