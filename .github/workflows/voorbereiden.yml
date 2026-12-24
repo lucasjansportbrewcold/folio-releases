@@ -37,7 +37,7 @@
 #   TAURI_SIGNING_PRIVATE_KEY  the private half of the update key (public half in tauri.conf.json)
 name: Trial prepare
 # publish looks for the prepare run of the same key by this name
-run-name: Ambo 0.1.902 ${{ 'prepare' }} a0b01b617345cc817468240fc3938ed1
+run-name: Ambo 0.1.910 ${{ 'prepare' }} 9b0a84041fa4b953d3572361bb6460dd
 
 on:
   push:
@@ -54,8 +54,8 @@ concurrency:
 
 env:
   SOURCE_REPO: lucasjansportbrewcold/agentic-office
-  FOLIO_SHA: c917e6a429abb1d698c5ea82730cc3b0fc9f1079
-  FOLIO_VERSION: 0.1.902
+  FOLIO_SHA: 125f47678b74ed58079cb9afde92f6905dce02a3
+  FOLIO_VERSION: 0.1.910
   MODE: ${{ 'prepare' }}
   # signed in publish, not while building
   PUBLISH: 'false'
@@ -97,7 +97,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.FOLIO_SOURCE_TOKEN }}
-          ASKED: a0b01b617345cc817468240fc3938ed1
+          ASKED: 9b0a84041fa4b953d3572361bb6460dd
         run: |
           key=$(gh api "repos/$SOURCE_REPO/git/trees/$FOLIO_SHA" --jq '[.tree[] | select(.path | test("\\.md$|^(docs|briefs|anti-slop|conformance|e2e|out|\\.claude|\\.github)$") | not) | "\(.path) \(.sha)"] | sort | join("\n")' | sha256sum | cut -c1-32)
           echo "The key of this source: $key"
