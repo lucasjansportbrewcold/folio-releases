@@ -53,7 +53,7 @@ concurrency:
 
 env:
   SOURCE_REPO: lucasjansportbrewcold/agentic-office
-  FOLIO_SHA: 37513ed899790d1b78c198f60232857d9c45b8d2
+  FOLIO_SHA: a60d058c4fbf2bed1d0a28eed2af21dde2611f4f
   FOLIO_VERSION: 0.1.1
   MODE: ${{ 'test' }}
   # signed in publish, not while building
