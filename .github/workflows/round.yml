@@ -16,7 +16,7 @@
 #    (age, ML-KEM-768 with X25519), whose other half is not on GitHub;
 #  - it starts only from someone who may write to this repository; there is no pull_request trigger.
 name: Test round trial
-run-name: Round 472385b61dd7abcd0247c242c498cff836bd2afd
+run-name: Round f1283424694dfa55784d4a22b1f6b8a2f8a136fd
 
 on:
   push:
@@ -26,12 +26,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: round-trial
+  group: round-two
   cancel-in-progress: true
 
 env:
   SOURCE_REPO: lucasjansportbrewcold/agentic-office
-  ROUND_SHA: 472385b61dd7abcd0247c242c498cff836bd2afd
+  ROUND_SHA: f1283424694dfa55784d4a22b1f6b8a2f8a136fd
+  # the scripts of the round come from main, so a commit cannot change how it is judged
+  ROUND_TOOL: claude/project-thread-85qy7j
+  TOOL: .round/tool
 
 jobs:
   part:
@@ -44,25 +47,18 @@ jobs:
         include:
           - { part: checks }
           - { part: rust-ui }
+          - { part: rust-desktop }
           - { part: rust-sheet }
           - { part: rust-server }
           - { part: rust-rest }
-          - { part: addon }
           - { part: unit, k: 1, n: 4 }
           - { part: unit, k: 2, n: 4 }
           - { part: unit, k: 3, n: 4 }
           - { part: unit, k: 4, n: 4 }
-          - { part: browser, k: 1, n: 7 }
-          - { part: browser, k: 2, n: 7 }
-          - { part: browser, k: 3, n: 7 }
-          - { part: browser, k: 4, n: 7 }
-          - { part: browser, k: 5, n: 7 }
-          - { part: browser, k: 6, n: 7 }
-          - { part: browser, k: 7, n: 7 }
-    env:
+    env: &env
       NAME: ${{ matrix.part }}${{ matrix.n && format('-{0}', matrix.k) || '' }}
       RUST: ${{ (startsWith(matrix.part, 'rust-') || matrix.part == 'addon') && 'yes' || '' }}
-    steps:
+    steps: &steps
       - uses: actions/checkout@v4
         with:
           repository: ${{ env.SOURCE_REPO }}
@@ -70,13 +66,25 @@ jobs:
           token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
           persist-credentials: false
 
+      - name: The round's own scripts
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.ROUND_TOOL }}
+          token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: .round/tool
+          sparse-checkout: |
+            scripts/cloud/round
+            apps/desktop/release/windows
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
 
       # public packages only
       - name: npm's packages
-        if: ${{ !startsWith(matrix.part, 'rust-') }}
+        if: env.RUST == ''
         uses: actions/cache@v4
         with:
           path: ~/.npm
@@ -85,7 +93,7 @@ jobs:
 
       # the tests open Ambo's files in LibreOffice and python-docx, and measure with these fonts
       - name: Tools and fonts
-        if: env.RUST == '' && matrix.part != 'checks' || matrix.part == 'addon'
+        if: matrix.part == 'unit' || matrix.part == 'browser' || matrix.part == 'addon-tests'
         run: |
           sudo rm -f /var/lib/man-db/auto-update
           sudo apt-get update -qq > /dev/null
@@ -119,7 +127,7 @@ jobs:
         env:
           AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
         run: |
-          scripts/cloud/round/rust-cache.sh open built .round/cache
+          $TOOL/scripts/cloud/round/rust-cache.sh open built .round/cache
           rm -rf .round/cache
           # linking needs libxkbcommon.so, which only the -dev package has: a link does the same
           mkdir -p .round/lib && ln -sfn /usr/lib/x86_64-linux-gnu/libxkbcommon.so.0 .round/lib/libxkbcommon.so
@@ -134,10 +142,35 @@ jobs:
       - name: Unpack that
         env:
           AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
-        run: apps/desktop/release/windows/sealed.sh open .round/history/sealed || true
+        run: $TOOL/apps/desktop/release/windows/sealed.sh open .round/history/sealed || true
+
+      - name: The Rust add-on
+        if: matrix.part == 'browser' || matrix.part == 'addon-tests'
+        uses: actions/download-artifact@v4
+        with:
+          name: round-addon
+          path: .round/addon
+      - name: Unpack that too
+        if: matrix.part == 'browser' || matrix.part == 'addon-tests'
+        env:
+          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+        run: $TOOL/apps/desktop/release/windows/sealed.sh open .round/addon/sealed
 
       - name: Test
-        run: node scripts/cloud/round/part.mjs ${{ matrix.part }} ${{ matrix.k }} ${{ matrix.n }}
+        run: node $TOOL/scripts/cloud/round/part.mjs ${{ matrix.part }} ${{ matrix.k }} ${{ matrix.n }}
+
+      - name: Seal the add-on
+        if: matrix.part == 'addon'
+        env:
+          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+        run: $TOOL/apps/desktop/release/windows/sealed.sh seal .round/addon/sealed rust/target/release/libfolio_node.so rust/target/release/ambo-mcp
+      - uses: actions/upload-artifact@v4
+        if: matrix.part == 'addon'
+        with:
+          name: round-addon
+          path: .round/addon
+          compression-level: 0
+          retention-days: 1
 
       - name: Seal what came out
         if: ${{ !cancelled() }}
@@ -147,7 +180,7 @@ jobs:
           mkdir -p "round-parts/$NAME"
           cp -r round-out/result.json round-out/log.txt rust/target/cargo-timings/cargo-timing.html "round-parts/$NAME/" 2> /dev/null || true
           [ ! -d test-results ] || find test-results \( -name '*.png' -o -name 'error-context.md' \) -exec cp --parents {} "round-parts/$NAME/" \;
-          apps/desktop/release/windows/sealed.sh seal "sealed/$NAME" round-parts
+          $TOOL/apps/desktop/release/windows/sealed.sh seal "sealed/$NAME" round-parts
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
@@ -161,25 +194,60 @@ jobs:
         if: ${{ !cancelled() && env.RUST }}
         env:
           AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
-        run: scripts/cloud/round/rust-cache.sh seal built "$GITHUB_WORKSPACE/.round/cache"
+        run: $TOOL/scripts/cloud/round/rust-cache.sh seal built "$GITHUB_WORKSPACE/.round/cache"
       - uses: actions/cache/save@v4
         if: ${{ !cancelled() && env.RUST }}
         with:
           path: ${{ github.workspace }}/.round/cache
           key: round-built-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
 
+  # The Rust add-on that the server loads, as it ships, for the browser tests: they test what people run
+  addon:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - { part: addon }
+    env: *env
+    steps: *steps
+
+  after:
+    name: ${{ matrix.part }}${{ matrix.n && format(' {0}/{1}', matrix.k, matrix.n) || '' }}
+    needs: addon
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: addon-tests }
+          - { part: browser, k: 1, n: 9 }
+          - { part: browser, k: 2, n: 9 }
+          - { part: browser, k: 3, n: 9 }
+          - { part: browser, k: 4, n: 9 }
+          - { part: browser, k: 5, n: 9 }
+          - { part: browser, k: 6, n: 9 }
+          - { part: browser, k: 7, n: 9 }
+          - { part: browser, k: 8, n: 9 }
+          - { part: browser, k: 9, n: 9 }
+    env: *env
+    steps: *steps
+
   report:
-    needs: part
+    needs: [part, addon, after]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - name: The round's own scripts
+        uses: actions/checkout@v4
         with:
           repository: ${{ env.SOURCE_REPO }}
-          ref: ${{ env.ROUND_SHA }}
+          ref: ${{ env.ROUND_TOOL }}
           token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
           persist-credentials: false
+          path: .round/tool
           sparse-checkout: |
             scripts/cloud/round
             apps/desktop/release/windows
@@ -197,11 +265,11 @@ jobs:
         env:
           AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
         run: |
-          for f in sealed/*.seal; do apps/desktop/release/windows/sealed.sh open "${f%.seal}"; done
-          apps/desktop/release/windows/sealed.sh open .round/history/sealed || true
-          node scripts/cloud/round/report.mjs || echo red > .round/red
+          for f in sealed/*.seal; do $TOOL/apps/desktop/release/windows/sealed.sh open "${f%.seal}"; done
+          $TOOL/apps/desktop/release/windows/sealed.sh open .round/history/sealed || true
+          node $TOOL/scripts/cloud/round/report.mjs || echo red > .round/red
           rm -rf .round/history
-          apps/desktop/release/windows/sealed.sh seal .round/history/sealed .round/timings.json .round/rounds.json
+          $TOOL/apps/desktop/release/windows/sealed.sh seal .round/history/sealed .round/timings.json .round/rounds.json
       - uses: actions/cache/save@v4
         with:
           path: .round/history
@@ -211,11 +279,16 @@ jobs:
           curl -fsSL --retry 3 -o age.tgz https://github.com/FiloSottile/age/releases/download/v1.3.1/age-v1.3.1-linux-amd64.tar.gz
           echo 'bdc69c09cbdd6cf8b1f333d372a1f58247b3a33146406333e30c0f26e8f51377  age.tgz' | sha256sum -c --quiet
           tar xzf age.tgz
-          tar -c round-parts report.json | zstd -q -10 -T0 | age/age -R scripts/cloud/round/recipient.txt > report.age
-      - uses: actions/upload-artifact@v4
-        with:
-          name: round-report
-          path: report.age
-          compression-level: 0
-          retention-days: 7
+          # in this log, because the threads' containers may read logs and not artifacts. Pictures only of
+          # what failed, and only while it stays small
+          tar -c report.json $(find round-parts -name log.txt -o -name cargo-timing.html) | zstd -q -19 -T0 > report.tar.zst
+          pictures=$(find round-parts \( -name '*.png' -o -name error-context.md \) | head -40)
+          if [ -n "$pictures" ]; then
+            tar -c report.json $(find round-parts -name log.txt) $pictures | zstd -q -19 -T0 > with.tar.zst
+            [ "$(stat -c %s with.tar.zst)" -gt 8000000 ] || mv with.tar.zst report.tar.zst
+          fi
+          age/age -R $TOOL/scripts/cloud/round/recipient.txt < report.tar.zst > report.age
+          echo '-----ROUND REPORT-----'
+          base64 -w 1000 report.age
+          echo '-----END-----'
       - run: '[ ! -e .round/red ]'
