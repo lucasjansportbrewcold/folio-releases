@@ -53,7 +53,7 @@ concurrency:
 
 env:
   SOURCE_REPO: lucasjansportbrewcold/agentic-office
-  FOLIO_SHA: a60d058c4fbf2bed1d0a28eed2af21dde2611f4f
+  FOLIO_SHA: 3b0c43e095be64f5e3db9e477d7d4dcd114b398a
   FOLIO_VERSION: 0.1.1
   MODE: ${{ 'test' }}
   # signed in publish, not while building
@@ -71,7 +71,7 @@ jobs:
       contents: read
     outputs:
       ready: ${{ steps.prepared.outputs.ready }}
-      run: '51623578054'
+      run: '51624916331'
       out: ${{ steps.prepared.outputs.out }}
       key: ${{ steps.key.outputs.key }}
     steps:

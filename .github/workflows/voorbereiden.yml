@@ -35,27 +35,28 @@
 # Secrets of this repository:
 #   FOLIO_SOURCE_TOKEN         fine-grained token that may read agentic-office (Contents: read)
 #   TAURI_SIGNING_PRIVATE_KEY  the private half of the update key (public half in tauri.conf.json)
-name: Trial of the new build
+name: Trial prepare
 # publish looks for the prepare run of the same key by this name
-run-name: Ambo 0.1.1 ${{ 'test' }} ${{ github.event.client_payload.key }}
+run-name: Ambo 0.1.900 ${{ 'prepare' }} 3b06bd4e1b4a0f677caf7a78130def1e
 
 on:
   push:
     branches: [claude/bouwtijd-proef]
+    paths: [.github/workflows/voorbereiden.yml]
 
 permissions:
   contents: read
 
 # a newer push to the same bundle stops its older build; every other run has a group of its own
 concurrency:
-  group: trial-build
+  group: folio-build-trial-prepare
   cancel-in-progress: true
 
 env:
   SOURCE_REPO: lucasjansportbrewcold/agentic-office
-  FOLIO_SHA: a60d058c4fbf2bed1d0a28eed2af21dde2611f4f
-  FOLIO_VERSION: 0.1.1
-  MODE: ${{ 'test' }}
+  FOLIO_SHA: 3b0c43e095be64f5e3db9e477d7d4dcd114b398a
+  FOLIO_VERSION: 0.1.900
+  MODE: ${{ 'prepare' }}
   # signed in publish, not while building
   PUBLISH: 'false'
   AMBO_RELEASE_NAMES: '1'
@@ -96,7 +97,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.FOLIO_SOURCE_TOKEN }}
-          ASKED: ${{ github.event.client_payload.key }}
+          ASKED: 3b06bd4e1b4a0f677caf7a78130def1e
         run: |
           key=$(gh api "repos/$SOURCE_REPO/git/trees/$FOLIO_SHA" --jq '[.tree[] | select(.path | test("\\.md$|^(docs|briefs|anti-slop|conformance|e2e|out|\\.claude|\\.github)$") | not) | "\(.path) \(.sha)"] | sort | join("\n")' | sha256sum | cut -c1-32)
           echo "The key of this source: $key"
