@@ -175,7 +175,9 @@ jobs:
   # started and failed, a time-out and a run somebody cancelled stay as they are
   again:
     needs: macos
-    if: ${{ always() && needs.macos.result == 'cancelled' && github.event_name == 'repository_dispatch' }}
+    # GitHub calls a job that got no Mac cancelled, but its result here is another one: this job was
+    # skipped for it (24 December 2026). The step below reads why there was no app
+    if: ${{ always() && needs.macos.result != 'success' && github.event_name == 'repository_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
