@@ -28,8 +28,8 @@
 #  - it starts only from agentic-office (repository_dispatch) or from someone who may write to
 #    this repository (Run workflow); there is no pull_request trigger, so a fork can not start it
 #    with the secrets;
-#  - the update key is given to one step of one job, which runs no code of the build: `Sign` in
-#    publish. Only a commit that is on main is published;
+#  - the update key is given to two steps, in jobs that run no code of the build: `Sign` in publish
+#    and `Sign the list` in sign-differences. Only a commit that is on main is published;
 #  - the logs are public: a failing compile can show a few lines of code in them. (The installers
 #    contain the bundled server as JavaScript anyway.)
 #
@@ -523,6 +523,9 @@ jobs:
       actions: read
     env:
       VERSION: ${{ needs.plan.outputs.ready || github.event.client_payload.version || inputs.version }}
+    outputs:
+      version: ${{ steps.newer.outputs.yes == 'true' && env.VERSION || '' }}
+      make: ${{ steps.bases.outputs.make }}
     steps:
       # only what is needed here, not the source
       - uses: actions/checkout@v4
@@ -533,6 +536,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             apps/desktop/scripts/release.mjs
+            apps/desktop/scripts/update-list.mjs
             apps/desktop/src-tauri/tauri.conf.json
           sparse-checkout-cone-mode: false
           path: source
@@ -588,3 +592,137 @@ jobs:
         run: |
           jq -n --arg sha "$FOLIO_SHA" --arg version "$VERSION" '{event_type: "folio-mac", client_payload: {sha: $sha, version: $version}}' \
             | gh api "repos/$GITHUB_REPOSITORY/dispatches" --input -
+
+      - name: Which versions get their differences to it
+        id: bases
+        # (a version from before the differences has no script for them)
+        if: steps.newer.outputs.yes == 'true' && hashFiles('source/apps/desktop/scripts/update-list.mjs') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=60" --jq '.[].tag_name | ltrimstr("v")' | node source/apps/desktop/scripts/update-list.mjs bases "$VERSION")
+          echo "make=$(jq -c '["list"] + .' <<< "$bases")" | tee -a "$GITHUB_OUTPUT"
+
+  # An installed Ambo downloads only what changed, sets it ready while it runs and takes it over under
+  # the open window (ARCHITECTURE §5.2c). The differences are made from the installers that are out, when the
+  # version is out already: publishing does not wait for them, and an Ambo that looks in these few
+  # minutes looks again a little later. Each is tried: the older version has to become this one
+  differences:
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.outputs.make != '' }}
+    name: differences (${{ matrix.what }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        what: ${{ fromJSON(needs.publish.outputs.make) }}
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.publish.outputs.version }}
+      WHAT: ${{ matrix.what }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.FOLIO_SHA }}
+          token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: rust
+
+      - name: Get the installers
+        shell: bash
+        run: |
+          get() {
+            curl -sSfL --retry 5 --retry-all-errors -o "$1.exe" "https://github.com/$GITHUB_REPOSITORY/releases/download/v$1/Ambo_$1_x64-setup.exe"
+            mkdir "$1" && 7z x -bso0 -bsp0 -o"$1" "$1.exe"
+          }
+          command -v 7z > /dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq p7zip-full > /dev/null; }
+          mkdir "$RUNNER_TEMP/ambo" && cd "$RUNNER_TEMP/ambo"
+          get "$VERSION"
+          [ "$WHAT" = list ] || get "$WHAT"
+
+      - name: Make them
+        shell: bash
+        run: |
+          (cd rust && cargo build --release --locked -p ambo-update --features make)
+          tool=$PWD/rust/target/release/ambo-update
+          mkdir out
+          cd "$RUNNER_TEMP/ambo"
+          if [ "$WHAT" = list ]; then
+            "$tool" list "$VERSION" "$VERSION" "$VERSION.exe" "$GITHUB_WORKSPACE/out/update.json"
+          else
+            "$tool" pack "$WHAT" "$WHAT" "$VERSION" "$VERSION" "$GITHUB_WORKSPACE/out"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ambo-differences-${{ matrix.what }}
+          path: out
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  # Signs the list and puts it with the version. One that could not be made is left out: who has that
+  # version gets the installer
+  sign-differences:
+    needs: [publish, differences]
+    if: ${{ !cancelled() && needs.publish.outputs.make != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write   # the release
+    env:
+      VERSION: ${{ needs.publish.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.FOLIO_SHA }}
+          token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: |
+            apps/desktop/scripts/update-list.mjs
+            apps/desktop/src-tauri/update-key.txt
+          sparse-checkout-cone-mode: false
+          path: source
+
+      # ML-DSA is in Node from 24.6 on
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ambo-differences-*
+          path: out
+          merge-multiple: true
+
+      - name: The list of the version before
+        shell: bash
+        env:
+          MAKE: ${{ needs.publish.outputs.make }}
+        run: |
+          for v in $(jq -r '.[1:][]' <<< "$MAKE"); do
+            curl -sSfL -o before.ambo "https://github.com/$GITHUB_REPOSITORY/releases/download/v$v/update.ambo" && { echo "of $v"; exit 0; }
+          done
+          echo "There is none yet"; rm -f before.ambo; touch before.ambo
+
+      # with the secret of the installer's signature, from which its keys come (update-list.mjs). It
+      # runs no code of the build, and checks the signature with the key installed copies have
+      - name: Sign the list
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: node source/apps/desktop/scripts/update-list.mjs sign out before.ambo
+
+      # the list last: what it names is there
+      - name: Publish them
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          packs=(out/*.pack)
+          [ ${#packs[@]} = 0 ] || gh release upload "v$VERSION" "${packs[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "v$VERSION" out/update.ambo --repo "$GITHUB_REPOSITORY" --clobber
