@@ -452,7 +452,7 @@ jobs:
       group: folio-publish
       cancel-in-progress: false
     permissions:
-      contents: read   # the release, and the start of mac.yml
+      contents: write   # the release, and the start of mac.yml
       actions: read
     env:
       VERSION: ${{ needs.plan.outputs.ready || '0.1.901' }}
@@ -514,5 +514,5 @@ jobs:
           printf '%s\n' "Ambo $VERSION. An installed Ambo (or Folio) updates itself. For a first install:" "" \
             "- **Windows**: Ambo-Windows-setup.exe" "- The Mac version follows (Ambo-macOS.dmg)" "" "(Folio-Windows-setup.exe is the same file, for old links.)" "" "<!-- source ${{ needs.plan.outputs.key }} -->" > notes.md
           # refuses a version that is there already
-          ls -l; cat latest.json; echo NOT PUBLISHED "v$VERSION" "Ambo_${VERSION}_x64-setup.exe" latest.json Ambo-Windows-setup.exe Folio-Windows-setup.exe \
+          cat latest.json; gh release create --draft "v$VERSION" "Ambo_${VERSION}_x64-setup.exe" latest.json Ambo-Windows-setup.exe Folio-Windows-setup.exe \
             --repo "$GITHUB_REPOSITORY" --title "Ambo $VERSION" --notes-file notes.md
