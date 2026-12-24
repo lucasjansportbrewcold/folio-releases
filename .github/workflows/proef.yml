@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: bouwtijd-proef
+  group: bouwtijd-proef-${{ github.sha }}
   cancel-in-progress: true
 env:
   SOURCE_REPO: lucasjansportbrewcold/agentic-office
@@ -20,15 +20,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: desktop-plain, pkg: '-p folio-desktop' }
           - { name: desktop-incr, pkg: '-p folio-desktop', incr: 'true' }
-          - { name: desktop-incr64, pkg: '-p folio-desktop', incr: 'true', cgu: '64' }
-          - { name: desktop-opt2, pkg: '-p folio-desktop', opt: '2' }
-          - { name: desktop-incr-threads, pkg: '-p folio-desktop', incr: 'true', threads: '4' }
-          - { name: print-incr, pkg: '-p folio-print', incr: 'true' }
-          - { name: http-plain, pkg: '-p folio-http --features folio-http/server' }
+          - { name: desktop-incr-ui-s, pkg: '-p folio-desktop', incr: 'true', ui: '"s"' }
+          - { name: desktop-incr-ui-1, pkg: '-p folio-desktop', incr: 'true', ui: '1' }
+          - { name: desktop-ui-s, pkg: '-p folio-desktop', ui: '"s"' }
           - { name: http-incr, pkg: '-p folio-http --features folio-http/server', incr: 'true' }
-          - { name: node-incr, pkg: '-p folio-node', incr: 'true' }
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
@@ -55,6 +51,7 @@ jobs:
           OPT: ${{ matrix.opt }}
           CGU: ${{ matrix.cgu }}
           THREADS: ${{ matrix.threads }}
+          UI: ${{ matrix.ui }}
         run: |
           sdk=$HOME/sdk; llvm=/usr/lib/llvm-18/bin; mkdir -p $sdk/bin
           printf '#!/bin/sh\nexec "%s/llvm-ml" --m64 "$@"\n' "$llvm" > $sdk/bin/ml64.exe; chmod +x $sdk/bin/ml64.exe
@@ -67,7 +64,7 @@ jobs:
           export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link
           export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static"
           export LIB="$sdk/crt/lib/x86_64;$sdk/sdk/lib/ucrt/x86_64;$sdk/sdk/lib/um/x86_64"
-          [ -z "$INCR" ] || export CARGO_PROFILE_RELEASE_INCREMENTAL=true
+          [ -z "$INCR" ] || export CARGO_INCREMENTAL=1
           [ -z "$OPT" ] || export CARGO_PROFILE_RELEASE_OPT_LEVEL=$OPT
           [ -z "$CGU" ] || export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$CGU
           [ -z "$THREADS" ] || { export RUSTC_BOOTSTRAP=1; export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="$CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS -Zthreads=$THREADS"; }
@@ -75,7 +72,7 @@ jobs:
           git checkout -q "$A"; cd rust; rustup target add $T 2>&1 | tail -1
           b() {
             s=$SECONDS
-            cargo build --release --locked --target $T ${{ matrix.pkg }} --timings > log 2>&1 || { tail -5 log | cut -c1-300; exit 1; }
+            cargo build --release --locked --target $T ${{ matrix.pkg }} --timings ${UI:+--config "profile.release.package.folio-ui.opt-level=$UI"} > log 2>&1 || { tail -5 log | cut -c1-300; exit 1; }
             echo "== $1: $((SECONDS-s)) s"
             # what each crate took, from the report cargo writes
             f=$(ls -t target/cargo-timings/cargo-timing-*.html | head -1)
@@ -84,7 +81,7 @@ jobs:
           t=open(sys.argv[1]).read()
           u=json.loads(re.search(r'const UNIT_DATA = (\[.*?\]);\n',t,re.S).group(1))
           u.sort(key=lambda x:-x['duration'])
-          for x in u[:14]: print('  %6.1f s  from %6.1f  %s%s'%(x['duration'],x['start'],x['name'],x.get('target','')), x.get('sections') or x.get('rmeta_time') or '')
+          for x in u[:9]: print('  %6.1f s  from %6.1f  %s%s'%(x['duration'],x['start'],x['name'],x.get('target','')), x.get('sections') or x.get('rmeta_time') or '')
           P
           }
           b "first commit, from nothing"
@@ -92,5 +89,6 @@ jobs:
           ls -l target/$T/release/*.{exe,dll} 2>/dev/null || true
           git checkout -q "$B"
           b "the next merge"
+          du -sh target/$T/release/{deps,incremental}; tar -c target | zstd -T0 -3 | wc -c; ls -l target/$T/release/*.exe
           touch crates/folio-ui/src/lib.rs crates/folio-http/src/lib.rs crates/folio-node/src/lib.rs
           b "the last crates again, nothing changed"
