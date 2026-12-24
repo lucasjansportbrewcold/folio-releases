@@ -304,7 +304,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for product in native print server core tools shell; do
+          for product in native print server core tools shell macos-ARM64 macos-X64; do
             gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=sealed-$product&per_page=100" \
               --jq '[.artifacts[] | select(.expired | not)] | sort_by(.created_at) | reverse | .[2:][] | .id' \
               | while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" && echo "dropped an older sealed-$product"; done
