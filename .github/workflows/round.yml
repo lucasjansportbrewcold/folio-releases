@@ -16,7 +16,7 @@
 #    (age, ML-KEM-768 with X25519), whose other half is not on GitHub;
 #  - it starts only from someone who may write to this repository; there is no pull_request trigger.
 name: Test round trial
-run-name: Round 9a5142d597585b49ca9169a7e60eac4c9143007c
+run-name: Round d518d5022eeb22167f4fcbd702657623514cb73d
 
 on:
   push:
@@ -26,12 +26,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: round-four
+  group: round-five
   cancel-in-progress: true
 
 env:
   SOURCE_REPO: lucasjansportbrewcold/agentic-office
-  ROUND_SHA: 9a5142d597585b49ca9169a7e60eac4c9143007c
+  ROUND_SHA: d518d5022eeb22167f4fcbd702657623514cb73d
   # the scripts of the round come from main, so a commit cannot change how it is judged
   ROUND_TOOL: claude/project-thread-85qy7j
   TOOL: .round/tool
@@ -181,7 +181,9 @@ jobs:
           AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
         run: |
           mkdir -p "round-parts/$NAME"
-          cp -r round-out/result.json round-out/log.txt rust/target/cargo-timings/cargo-timing.html "round-parts/$NAME/" 2> /dev/null || true
+          cp round-out/result.json round-out/log.txt "round-parts/$NAME/" 2> /dev/null || true
+          # what the compiler spent its time on; cargo names the file after the moment
+          [ ! -d rust/target/cargo-timings ] || cp "$(ls -t rust/target/cargo-timings/*.html | head -1)" "round-parts/$NAME/cargo-timing.html"
           [ ! -d test-results ] || find test-results \( -name '*.png' -o -name 'error-context.md' \) -exec cp --parents {} "round-parts/$NAME/" \;
           $TOOL/apps/desktop/release/windows/sealed.sh seal "sealed/$NAME" round-parts
       - uses: actions/upload-artifact@v4
@@ -229,15 +231,17 @@ jobs:
       matrix:
         include:
           - { part: addon-tests }
-          - { part: browser, k: 1, n: 9 }
-          - { part: browser, k: 2, n: 9 }
-          - { part: browser, k: 3, n: 9 }
-          - { part: browser, k: 4, n: 9 }
-          - { part: browser, k: 5, n: 9 }
-          - { part: browser, k: 6, n: 9 }
-          - { part: browser, k: 7, n: 9 }
-          - { part: browser, k: 8, n: 9 }
-          - { part: browser, k: 9, n: 9 }
+          - { part: browser, k: 1, n: 11 }
+          - { part: browser, k: 2, n: 11 }
+          - { part: browser, k: 3, n: 11 }
+          - { part: browser, k: 4, n: 11 }
+          - { part: browser, k: 5, n: 11 }
+          - { part: browser, k: 6, n: 11 }
+          - { part: browser, k: 7, n: 11 }
+          - { part: browser, k: 8, n: 11 }
+          - { part: browser, k: 9, n: 11 }
+          - { part: browser, k: 10, n: 11 }
+          - { part: browser, k: 11, n: 11 }
     env: *env
     steps: *steps
 
