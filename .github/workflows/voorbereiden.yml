@@ -38,7 +38,7 @@
 #   TAURI_SIGNING_PRIVATE_KEY  the private half of the update key (public half in tauri.conf.json)
 name: Trial prepare
 # publish looks for the prepare run of the same key by this name
-run-name: Ambo 0.1.930 ${{ 'prepare' }} aa87198030a8f574c48db5e9b9b7ab66
+run-name: Ambo 0.1.931 ${{ 'prepare' }} aa87198030a8f574c48db5e9b9b7ab66
 
 on:
   push:
@@ -56,7 +56,7 @@ concurrency:
 env:
   SOURCE_REPO: lucasjansportbrewcold/agentic-office
   FOLIO_SHA: 9d6b748107e09d3c45dcd0e12ed653f09577220b
-  FOLIO_VERSION: 0.1.930
+  FOLIO_VERSION: 0.1.931
   MODE: ${{ 'prepare' }}
   # signed in publish, not while building
   PUBLISH: 'false'
