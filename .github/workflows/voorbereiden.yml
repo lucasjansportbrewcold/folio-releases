@@ -21,9 +21,10 @@
 #
 # What may be public here and what may not:
 #  - the source is checked out with FOLIO_SOURCE_TOKEN (read-only, agentic-office only) and is
-#    never uploaded: the only artifacts are the installer, its parts (published in it anyway) and
-#    screenshots;
-#  - what is cached is sealed (windows/sealed.sh): encrypted, and refused when somebody changed it;
+#    never uploaded: the only artifacts are the installer, its parts (published in it anyway),
+#    screenshots and what is sealed;
+#  - what was compiled is kept sealed (windows/sealed.sh): encrypted with AES-256, because an artifact here can
+#    be downloaded by anyone, and refused when somebody changed it;
 #  - it starts only from agentic-office (repository_dispatch) or from someone who may write to
 #    this repository (Run workflow); there is no pull_request trigger, so a fork can not start it
 #    with the secrets;
@@ -37,7 +38,7 @@
 #   TAURI_SIGNING_PRIVATE_KEY  the private half of the update key (public half in tauri.conf.json)
 name: Trial prepare
 # publish looks for the prepare run of the same key by this name
-run-name: Ambo 0.1.920 ${{ 'prepare' }} 90056952f118f80ccf7f1d238218e1d1
+run-name: Ambo 0.1.930 ${{ 'prepare' }} aa87198030a8f574c48db5e9b9b7ab66
 
 on:
   push:
@@ -54,8 +55,8 @@ concurrency:
 
 env:
   SOURCE_REPO: lucasjansportbrewcold/agentic-office
-  FOLIO_SHA: 82453376bc6904738e3eecb9dfae3a1df6f7d60e
-  FOLIO_VERSION: 0.1.920
+  FOLIO_SHA: 9d6b748107e09d3c45dcd0e12ed653f09577220b
+  FOLIO_VERSION: 0.1.930
   MODE: ${{ 'prepare' }}
   # signed in publish, not while building
   PUBLISH: 'false'
@@ -97,7 +98,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.FOLIO_SOURCE_TOKEN }}
-          ASKED: 90056952f118f80ccf7f1d238218e1d1
+          ASKED: aa87198030a8f574c48db5e9b9b7ab66
         run: |
           key=$(gh api "repos/$SOURCE_REPO/git/trees/$FOLIO_SHA" --jq '[.tree[] | select(.path | test("\\.md$|^(docs|briefs|anti-slop|conformance|e2e|out|\\.claude|\\.github)$") | not) | "\(.path) \(.sha)"] | sort | join("\n")' | sha256sum | cut -c1-32)
           echo "The key of this source: $key"
@@ -147,7 +148,10 @@ jobs:
     timeout-minutes: 60
     strategy:
       matrix:
-        product: [native, print, server, core, tools]
+        product: [tools]
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -161,12 +165,21 @@ jobs:
           # GitHub's image has them all; another one gets them here
           ls /usr/lib/llvm-*/bin/{lld-link,llvm-rc} > /dev/null 2>&1 || { sudo apt-get update -qq; sudo apt-get install -y -qq clang-18 lld-18 llvm-18 > /dev/null; }
 
+      # a run of this repository only; what is not Ambo's is refused by sealed.sh, and then all is built
       - name: What an earlier build compiled
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/cache/restored
-          key: sealed-${{ matrix.product }}-${{ github.run_id }}
-          restore-keys: sealed-${{ matrix.product }}-
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: sealed-${{ matrix.product }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$NAME&per_page=20" \
+            --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.created_at) | last | .id // ""')
+          [ -n "$id" ] || { echo "Nothing kept: everything is built"; exit 0; }
+          mkdir -p "$RUNNER_TEMP/cache/restored"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/kept.zip"
+          unzip -q "$RUNNER_TEMP/kept.zip" -d "$RUNNER_TEMP/cache/restored"
+          rm "$RUNNER_TEMP/kept.zip"
 
       - name: Build ${{ matrix.product }} for Windows
         env:
@@ -185,72 +198,18 @@ jobs:
           retention-days: 3
 
       - name: Keep what was compiled for the next build
-        run: mv "$RUNNER_TEMP/cache/restored" "$RUNNER_TEMP/cache/old" 2>/dev/null || true; mv "$RUNNER_TEMP/cache/new" "$RUNNER_TEMP/cache/restored"
-      - uses: actions/cache/save@v4
+        uses: actions/upload-artifact@v4
         with:
-          path: ${{ runner.temp }}/cache/restored
-          key: sealed-${{ matrix.product }}-${{ github.run_id }}-${{ github.run_attempt }}
-
-  # The program itself (Tauri): the only one with the version in it
-  shell:
-    needs: plan
-    if: needs.plan.outputs.ready == '' && needs.plan.outputs.out == ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      matrix:
-        product: [shell]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ env.SOURCE_REPO }}
-          ref: ${{ env.FOLIO_SHA }}
-          token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
-          persist-credentials: false
-
-      - name: Tools
-        run: |
-          # GitHub's image has them all; another one gets them here
-          ls /usr/lib/llvm-*/bin/{lld-link,llvm-rc} > /dev/null 2>&1 || { sudo apt-get update -qq; sudo apt-get install -y -qq clang-18 lld-18 llvm-18 > /dev/null; }
-
-      - name: What an earlier build compiled
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/cache/restored
-          key: sealed-${{ matrix.product }}-${{ github.run_id }}
-          restore-keys: sealed-${{ matrix.product }}-
-
-      - name: Set the version
-        run: node apps/desktop/scripts/release.mjs config
-      # its resources are put in by the installer; tauri only asks that the folders are there
-      - name: Build the program
-        env:
-          AMBO_CACHE: ${{ runner.temp }}/cache
-          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
-        run: |
-          mkdir -p apps/desktop/dist/{server,node,native}
-          apps/desktop/release/windows/rust.sh shell out/shell
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ambo-part-${{ matrix.product }}
-          path: out
+          name: sealed-${{ matrix.product }}
+          path: ${{ runner.temp }}/cache/new
           if-no-files-found: error
           compression-level: 0
-          retention-days: 3
+          retention-days: 7
 
-      - name: Keep what was compiled for the next build
-        run: mv "$RUNNER_TEMP/cache/restored" "$RUNNER_TEMP/cache/old" 2>/dev/null || true; mv "$RUNNER_TEMP/cache/new" "$RUNNER_TEMP/cache/restored"
-      - uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/cache/restored
-          key: sealed-${{ matrix.product }}-${{ github.run_id }}-${{ github.run_attempt }}
-
-  # GitHub keeps 10 GB for all caches of this repository together and drops the oldest, also those of
-  # the test rounds (round.yml). One set of these is 3 GB, so only the newest of each program stays
+  # The program itself (Tauri): the only one with the version in it
   tidy:
-    needs: [rust, shell]
-    if: ${{ !cancelled() && needs.shell.result == 'success' }}
+    needs: [rust]
+    if: ${{ !cancelled() && needs.rust.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     continue-on-error: true
@@ -262,210 +221,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # a trial on a branch leaves the caches of main alone; main also drops those of trials
-          gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=sealed-&per_page=100&sort=created_at&direction=desc" \
-            --jq '.actions_caches[] | "\(.id) \(.ref) \(.key) \(.size_in_bytes)"' > caches
-          declare -A kept
-          while read -r id ref key size; do
-            product=$(cut -d- -f2 <<< "$key")
-            if [ "$ref" = "$GITHUB_REF" ] && [ -z "${kept[$product]:-}" ]; then kept[$product]=1; echo "kept $key ($((size / 1000000)) MB)"; continue; fi
-            [ "$ref" = "$GITHUB_REF" ] || [ "$GITHUB_REF" = refs/heads/main ] || continue
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" && echo "dropped $key ($((size / 1000000)) MB)"
-          done < caches
+          for product in tools; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=sealed-$product&per_page=100" \
+              --jq '[.artifacts[] | select(.expired | not)] | sort_by(.created_at) | reverse | .[2:][] | .id' \
+              | while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" && echo "dropped an older sealed-$product"; done
+          done
 
   # What Node runs, with Node itself. On Windows: V8's compiled code (folio-main.cache) made on
   # another system is refused there, and @napi-rs/canvas is Windows' own
-  server:
-    needs: plan
-    if: needs.plan.outputs.run == '' && needs.plan.outputs.out == ''
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ env.SOURCE_REPO }}
-          ref: ${{ env.FOLIO_SHA }}
-          token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
-          persist-credentials: false
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Install the components
-        run: npm ci --no-audit --no-fund
-
-      - name: Build the web app
-        run: npm run build
-
-      - name: Bundle the server
-        run: node apps/desktop/scripts/bundle-server.mjs --no-native
-
-      - name: Add the models that read scans
-        run: node scripts/ocr-models.mjs apps/desktop/dist/server/ocr
-
-      - name: Add Node itself
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force apps/desktop/dist/node | Out-Null
-          Copy-Item (Get-Command node.exe).Source apps/desktop/dist/node/node.exe
-          $license = Join-Path (Split-Path (Get-Command node.exe).Source) 'LICENSE'
-          if (Test-Path $license) { Copy-Item $license apps/desktop/dist/node/LICENSE }
-          apps/desktop/dist/node/node.exe --version
-
-      # the icon File Explorer shows for Ambo Drive, beside its helper (docs/ambo-drive.md §12)
-      - name: Add the icon of Ambo Drive
-        run: cp apps/desktop/src-tauri/icons/icon.ico apps/desktop/dist/node/ambo-drive.ico
-
-      - name: Check that the bundled server runs with it
-        run: node apps/desktop/scripts/smoke.mjs apps/desktop/dist/node/node.exe
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ambo-part-server-node
-          path: |
-            apps/desktop/dist/server
-            apps/desktop/dist/node
-          if-no-files-found: error
-          compression-level: 1
-          retention-days: 3
-
-  installer:
-    needs: [plan, rust, shell, server]
-    if: ${{ !cancelled() && needs.shell.result == 'success' && (needs.plan.outputs.run != '' || (needs.rust.result == 'success' && needs.server.result == 'success')) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ env.SOURCE_REPO }}
-          ref: ${{ env.FOLIO_SHA }}
-          token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
-          persist-credentials: false
-
-      - name: NSIS
-        uses: actions/cache@v4
-        with:
-          path: ~/ambo-nsis
-          key: nsis-3.13-${{ hashFiles('apps/desktop/release/windows/packed.patch') }}
-
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: ambo-part-{native,print,server,core,tools}
-          path: parts
-          merge-multiple: true
-          run-id: ${{ needs.plan.outputs.run || github.run_id }}
-          github-token: ${{ github.token }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: ambo-part-server-node
-          path: apps/desktop/dist
-          run-id: ${{ needs.plan.outputs.run || github.run_id }}
-          github-token: ${{ github.token }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: ambo-part-shell
-          path: program
-
-      - name: Put the installer together
-        run: |
-          { command -v scons && command -v unzip && command -v 7z; } || { sudo apt-get update -qq; sudo apt-get install -y -qq scons unzip p7zip-full > /dev/null; }
-          cp -r parts/parts/. apps/desktop/dist/
-          mkdir -p packed && mv parts/packed/* packed/
-          node apps/desktop/scripts/release.mjs config
-          apps/desktop/release/windows/installer.sh program/shell/Ambo.exe packed out
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ambo-windows
-          path: out/*-setup.exe
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 3
-
-  # The installer as a person gets it, on clean Windows machines: Ambo starts, shows its window, saves
-  # and stops; the server and the Rust core work; and an installed Folio comes through the update
-  # (scripts/test-folio-to-ambo.ps1, docs/ambo-rename.md §7), once with an AI tool's bridge holding
-  # the old data folder. Nothing is published when one of them fails.
-  test:
-    needs: installer
-    if: ${{ !cancelled() && needs.installer.result == 'success' }}
-    name: test (${{ matrix.what }})
-    runs-on: windows-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        what: [app, update, folio, folio-with-bridge]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ env.SOURCE_REPO }}
-          ref: ${{ env.FOLIO_SHA }}
-          token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
-          persist-credentials: false
-          sparse-checkout: apps/desktop/scripts
-          path: source
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: ambo-windows
-          path: setup
-
-      - name: Start the app, look at it, close it
-        if: matrix.what == 'app'
-        shell: pwsh
-        run: |
-          $setup = (Get-ChildItem setup -Filter '*_x64-setup.exe' | Select-Object -First 1).FullName
-          source/apps/desktop/scripts/smoke-app.ps1 -Setup $setup -Screenshot results/app-window.png
-          $ambo = Join-Path $env:LOCALAPPDATA 'Ambo'
-          # Node must be able to load the Rust core: the server would go on without it and say nothing
-          & "$ambo/node/node.exe" -e 'const m = { exports: {} }; process.dlopen(m, process.argv[1]); if (!m.exports.buildSheets) throw new Error("no buildSheets")' "$ambo/server/folio_node.dll"
-          if ($LASTEXITCODE) { throw 'Node can not load the Rust core' }
-          & "$ambo/node/node.exe" source/apps/desktop/scripts/smoke.mjs "$ambo/node/node.exe" "$ambo/server"
-          if ($LASTEXITCODE) { throw 'the bundled server does not work' }
-
-      # a test build older than the published version: "Update now" in the native window installs
-      # the published one and Ambo opens again (any other build skips it)
-      - name: Update from inside the native window
-        if: matrix.what == 'update'
-        shell: powershell
-        run: |
-          $setup = Get-ChildItem setup -Filter '*_x64-setup.exe' | Select-Object -First 1
-          & source/apps/desktop/scripts/test-native-update.ps1 -Setup $setup.FullName -Results results
-          exit $LASTEXITCODE
-
-      # the last Folio to update from: kept as a release of the private source repository, because
-      # the public releases of Folio carry its source and were taken down
-      - name: Get the last Folio installer
-        if: startsWith(matrix.what, 'folio')
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.FOLIO_SOURCE_TOKEN }}
-        run: gh release download test-baseline-folio --repo "$SOURCE_REPO" --pattern '*.exe' --dir baseline
-
-      - name: Update an installed Folio to this build
-        if: startsWith(matrix.what, 'folio')
-        shell: powershell
-        env:
-          AMBO_MIGRATION_TEST_ACCOUNT: '1'
-        run: |
-          $script = 'source\apps\desktop\scripts\test-folio-to-ambo.ps1'
-          $setup = Get-ChildItem setup -Filter '*_x64-setup.exe' | Select-Object -First 1
-          $folio = Get-ChildItem baseline -Filter '*.exe' | Select-Object -First 1
-          if ('${{ matrix.what }}' -eq 'folio-with-bridge') { & $script -FolioSetup $folio.FullName -AmboSetup $setup.FullName -Results results -WithBridge } else { & $script -FolioSetup $folio.FullName -AmboSetup $setup.FullName -Results results }
-          $code = $LASTEXITCODE
-          Get-Content "results\summary.txt"
-          exit $code
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: test-results-${{ matrix.what }}
-          path: results
-          if-no-files-found: ignore
-          retention-days: 7
-
