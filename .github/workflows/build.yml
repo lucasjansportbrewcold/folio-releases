@@ -21,9 +21,10 @@
 #
 # What may be public here and what may not:
 #  - the source is checked out with FOLIO_SOURCE_TOKEN (read-only, agentic-office only) and is
-#    never uploaded: the only artifacts are the installer, its parts (published in it anyway) and
-#    screenshots;
-#  - what is cached is sealed (windows/sealed.sh): encrypted, and refused when somebody changed it;
+#    never uploaded: the only artifacts are the installer, its parts (published in it anyway),
+#    screenshots and what is sealed;
+#  - what was compiled is kept sealed (windows/sealed.sh): encrypted with AES-256, because an artifact here can
+#    be downloaded by anyone, and refused when somebody changed it;
 #  - it starts only from agentic-office (repository_dispatch) or from someone who may write to
 #    this repository (Run workflow); there is no pull_request trigger, so a fork can not start it
 #    with the secrets;
@@ -159,6 +160,9 @@ jobs:
     strategy:
       matrix:
         product: [native, print, server, core, tools]
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -172,12 +176,21 @@ jobs:
           # GitHub's image has them all; another one gets them here
           ls /usr/lib/llvm-*/bin/{lld-link,llvm-rc} > /dev/null 2>&1 || { sudo apt-get update -qq; sudo apt-get install -y -qq clang-18 lld-18 llvm-18 > /dev/null; }
 
+      # a run of this repository only; what is not Ambo's is refused by sealed.sh, and then all is built
       - name: What an earlier build compiled
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/cache/restored
-          key: sealed-${{ matrix.product }}-${{ github.run_id }}
-          restore-keys: sealed-${{ matrix.product }}-
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: sealed-${{ matrix.product }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$NAME&per_page=20" \
+            --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.created_at) | last | .id // ""')
+          [ -n "$id" ] || { echo "Nothing kept: everything is built"; exit 0; }
+          mkdir -p "$RUNNER_TEMP/cache/restored"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/kept.zip"
+          unzip -q "$RUNNER_TEMP/kept.zip" -d "$RUNNER_TEMP/cache/restored"
+          rm "$RUNNER_TEMP/kept.zip"
 
       - name: Build ${{ matrix.product }} for Windows
         env:
@@ -196,11 +209,13 @@ jobs:
           retention-days: 3
 
       - name: Keep what was compiled for the next build
-        run: mv "$RUNNER_TEMP/cache/restored" "$RUNNER_TEMP/cache/old" 2>/dev/null || true; mv "$RUNNER_TEMP/cache/new" "$RUNNER_TEMP/cache/restored"
-      - uses: actions/cache/save@v4
+        uses: actions/upload-artifact@v4
         with:
-          path: ${{ runner.temp }}/cache/restored
-          key: sealed-${{ matrix.product }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: sealed-${{ matrix.product }}
+          path: ${{ runner.temp }}/cache/new
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
 
   # The program itself (Tauri): the only one with the version in it
   shell:
@@ -211,6 +226,9 @@ jobs:
     strategy:
       matrix:
         product: [shell]
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -224,12 +242,21 @@ jobs:
           # GitHub's image has them all; another one gets them here
           ls /usr/lib/llvm-*/bin/{lld-link,llvm-rc} > /dev/null 2>&1 || { sudo apt-get update -qq; sudo apt-get install -y -qq clang-18 lld-18 llvm-18 > /dev/null; }
 
+      # a run of this repository only; what is not Ambo's is refused by sealed.sh, and then all is built
       - name: What an earlier build compiled
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/cache/restored
-          key: sealed-${{ matrix.product }}-${{ github.run_id }}
-          restore-keys: sealed-${{ matrix.product }}-
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: sealed-${{ matrix.product }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$NAME&per_page=20" \
+            --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.created_at) | last | .id // ""')
+          [ -n "$id" ] || { echo "Nothing kept: everything is built"; exit 0; }
+          mkdir -p "$RUNNER_TEMP/cache/restored"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/kept.zip"
+          unzip -q "$RUNNER_TEMP/kept.zip" -d "$RUNNER_TEMP/cache/restored"
+          rm "$RUNNER_TEMP/kept.zip"
 
       - name: Set the version
         run: node apps/desktop/scripts/release.mjs config
@@ -251,14 +278,18 @@ jobs:
           retention-days: 3
 
       - name: Keep what was compiled for the next build
-        run: mv "$RUNNER_TEMP/cache/restored" "$RUNNER_TEMP/cache/old" 2>/dev/null || true; mv "$RUNNER_TEMP/cache/new" "$RUNNER_TEMP/cache/restored"
-      - uses: actions/cache/save@v4
+        uses: actions/upload-artifact@v4
         with:
-          path: ${{ runner.temp }}/cache/restored
-          key: sealed-${{ matrix.product }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: sealed-${{ matrix.product }}
+          path: ${{ runner.temp }}/cache/new
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
 
-  # GitHub keeps 10 GB for all caches of this repository together and drops the oldest, also those of
-  # the test rounds (round.yml). One set of these is 3 GB, so only the newest of each program stays
+  # What was compiled is kept as artifacts, not in GitHub's cache: that holds 10 GB for the whole
+  # repository, and a few test rounds (round.yml) had pushed it all out within the hour (24 December 2026:
+  # 24 minutes instead of 7). One set is 3 GB, so older ones go. The newest two stay: another run can be
+  # reading the last but one
   tidy:
     needs: [rust, shell]
     if: ${{ !cancelled() && needs.shell.result == 'success' }}
@@ -273,16 +304,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # a trial on a branch leaves the caches of main alone; main also drops those of trials
-          gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=sealed-&per_page=100&sort=created_at&direction=desc" \
-            --jq '.actions_caches[] | "\(.id) \(.ref) \(.key) \(.size_in_bytes)"' > caches
-          declare -A kept
-          while read -r id ref key size; do
-            product=$(cut -d- -f2 <<< "$key")
-            if [ "$ref" = "$GITHUB_REF" ] && [ -z "${kept[$product]:-}" ]; then kept[$product]=1; echo "kept $key ($((size / 1000000)) MB)"; continue; fi
-            [ "$ref" = "$GITHUB_REF" ] || [ "$GITHUB_REF" = refs/heads/main ] || continue
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" && echo "dropped $key ($((size / 1000000)) MB)"
-          done < caches
+          for product in native print server core tools shell; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=sealed-$product&per_page=100" \
+              --jq '[.artifacts[] | select(.expired | not)] | sort_by(.created_at) | reverse | .[2:][] | .id' \
+              | while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" && echo "dropped an older sealed-$product"; done
+          done
 
   # What Node runs, with Node itself. On Windows: V8's compiled code (folio-main.cache) made on
   # another system is refused there, and @napi-rs/canvas is Windows' own

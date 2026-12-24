@@ -5,7 +5,8 @@
 # Builds the Mac app (one universal app, Apple silicon and Intel) of a version that is out for
 # Windows already, and adds it to that release and its latest.json. build.yml asks for it when it has
 # published a version. A run of its own, because GitHub often has no Mac free for a quarter of an hour
-# or more, and a new Windows version waited for that. One at a time, and only the newest waiting one
+# or more (all of 24 December 2026), and a new Windows version waited for that. Then it asks for itself
+# again, up to 24 times, every other time for an Intel Mac: those are less in demand. One at a time, and only the newest waiting one
 # is kept. The rules on what may be public are in build.yml.
 name: Build the Mac app of Ambo
 run-name: Ambo ${{ github.event.client_payload.version || inputs.version }} for Mac
@@ -48,7 +49,7 @@ jobs:
 
   macos:
     needs: check
-    runs-on: macos-latest
+    runs-on: ${{ github.event.client_payload.intel && 'macos-15-intel' || 'macos-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -123,6 +124,39 @@ jobs:
           path: apps/desktop/dist/macos/
           if-no-files-found: error
           retention-days: 3
+
+  # Not a workflow of its own that waits for this one to end: GitHub does not tell another workflow about a
+  # run that a workflow asked for, and build.yml asks for this one. Only when no Mac came: a Mac build that
+  # started and failed, a time-out and a run somebody cancelled stay as they are
+  again:
+    needs: macos
+    if: ${{ always() && needs.macos.result == 'cancelled' && github.event_name == 'repository_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write   # start this workflow again
+      actions: read
+      checks: read      # GitHub's message on the job
+    steps:
+      - name: Ask again when GitHub had no Mac free
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTEMPT: ${{ github.event.client_payload.attempt || 1 }}
+          MAX_ATTEMPTS: '24'
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+          job=$(gh api "$api/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.name == "macos") | .id')
+          if ! gh api "$api/check-runs/$job/annotations" --jq '.[].message' | grep -q 'job was not acquired by Runner'; then
+            echo "The Mac job was cancelled for another reason: not asked for again"; exit 0
+          fi
+          latest=$(gh api "$api/releases/latest" --jq '.tag_name | ltrimstr("v")')
+          if [ "$latest" != "$FOLIO_VERSION" ]; then echo "$latest is out: that one brings the Mac version"; exit 0; fi
+          if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then echo "::error::No Mac free in $ATTEMPT attempts"; exit 1; fi
+          jq -n --arg sha "$FOLIO_SHA" --arg version "$FOLIO_VERSION" --argjson attempt $((ATTEMPT + 1)) \
+            '{event_type: "folio-mac", client_payload: {sha: $sha, version: $version, attempt: $attempt, intel: ($attempt % 2 == 0)}}' \
+            | gh api "$api/dispatches" --input -
+          echo "GitHub had no Mac free: attempt $((ATTEMPT + 1)) of $MAX_ATTEMPTS is asked for"
 
   publish:
     needs: macos
