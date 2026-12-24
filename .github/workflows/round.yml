@@ -96,12 +96,16 @@ jobs:
       - name: Which tools and fonts
         id: tools
         if: matrix.part != 'checks' && matrix.part != 'addon'
-        run: echo "key=$($TOOL/scripts/cloud/round/tools.sh key ${{ matrix.part }})" >> "$GITHUB_OUTPUT"
+        run: |
+          key=$($TOOL/scripts/cloud/round/tools.sh key ${{ matrix.part }})
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "any=${key%-*}-" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         if: steps.tools.outputs.key
         with:
           path: ~/round-debs
           key: round-debs-${{ steps.tools.outputs.key }}
+          restore-keys: round-debs-${{ steps.tools.outputs.any }}
       - name: Tools and fonts
         if: steps.tools.outputs.key
         timeout-minutes: 15
@@ -261,7 +265,7 @@ jobs:
         run: |
           gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100&sort=created_at&direction=desc" \
             --jq '.actions_caches[] | [.id, .ref, .key, .size_in_bytes] | @tsv' > caches.tsv
-          awk -F'\t' '{ n = $3; sub(/-[0-9]+-[0-9]+$/, "", n) } n ~ /^round-/ && seen[$2 " " n]++ { print $1 }' caches.tsv \
+          awk -F'\t' '{ n = $3; sub(/-[0-9]+-[0-9]+$/, "", n) } n ~ /^round-/ && (seen[$2 " " n]++ || (ENVIRON["GITHUB_REF"] == "refs/heads/main" && $2 != "refs/heads/main")) { print $1 }' caches.tsv \
             | while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" --silent && echo "one older cache gone"; done
           awk -F'\t' '{ kind = $3 ~ /^round-/ ? "the round" : "the installer"; mb[kind] += $4 / 1e6; n[kind]++ } END { for (k in mb) printf "%s: %d MB in %d\n", k, mb[k], n[k] }' caches.tsv
 
