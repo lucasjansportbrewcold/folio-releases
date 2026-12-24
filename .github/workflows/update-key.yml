@@ -1,0 +1,32 @@
+# Once: prints the public key of the signed list of an update (agentic-office,
+# apps/desktop/scripts/update-list.mjs). It comes from the secret and says nothing about it.
+name: Public key of the updates
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/update-key.yml]
+permissions:
+  contents: read
+jobs:
+  key:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: lucasjansportbrewcold/agentic-office
+          ref: d96c62e8b5cc1d3940473112fbf71d35fbb42239
+          token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: apps/desktop/scripts/update-list.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: The public key
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          key=$(node apps/desktop/scripts/update-list.mjs public-key)
+          [ ${#key} = 2646 ] || { echo "::error::not a key"; exit 1; }
+          echo "::notice title=public-key::$key"
