@@ -17,3 +17,4 @@ jobs:
       - run: scripts/cloud/round/tools.sh install ${{ matrix.part }} ~/round-debs
       - run: ls ~/round-debs/*.deb | wc -l; soffice --version
       - run: sudo apt-get remove -y -qq 'libreoffice*' > /dev/null 2>&1; sudo apt-get autoremove -y -qq > /dev/null 2>&1; scripts/cloud/round/tools.sh install ${{ matrix.part }} ~/round-debs
+# 3
