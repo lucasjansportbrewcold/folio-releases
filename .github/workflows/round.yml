@@ -25,6 +25,7 @@ on:
 
 permissions:
   contents: read
+  actions: read # what an earlier round built
 
 concurrency:
   group: round-${{ github.event.client_payload.ref || github.run_id }}
@@ -100,16 +101,25 @@ jobs:
           key=$($TOOL/scripts/cloud/round/tools.sh key ${{ matrix.part }})
           echo "key=$key" >> "$GITHUB_OUTPUT"
           echo "any=${key%-*}-" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         if: steps.tools.outputs.key
         with:
           path: ~/round-debs
-          key: round-debs-${{ steps.tools.outputs.key }}
-          restore-keys: round-debs-${{ steps.tools.outputs.any }}
+          key: round-debs-${{ steps.tools.outputs.key }}-${{ github.run_id }}
+          restore-keys: |
+            round-debs-${{ steps.tools.outputs.key }}-
+            round-debs-${{ steps.tools.outputs.any }}
       - name: Tools and fonts
+        id: debs
         if: steps.tools.outputs.key
         timeout-minutes: 15
         run: $TOOL/scripts/cloud/round/tools.sh install ${{ matrix.part }} ~/round-debs
+      # the first machine that had to ask Ubuntu keeps them for the next round
+      - uses: actions/cache/save@v4
+        if: steps.debs.outputs.fetched
+        with:
+          path: ~/round-debs
+          key: round-debs-${{ steps.tools.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Rust's compiler and libraries
         if: env.RUST
@@ -124,13 +134,21 @@ jobs:
           key: round-cargo-${{ hashFiles('rust/Cargo.lock', 'rust/rust-toolchain.toml') }}
           restore-keys: round-cargo-
 
+      # kept as an artifact and not in GitHub's cache: that holds 10 GB for the whole repository, and what
+      # was compiled was gone from it within the hour. Artifacts of a public repository are free
       - name: What the last round built
         if: env.RUST
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ github.workspace }}/.round/cache
-          key: round-built-${{ matrix.part }}-${{ github.run_id }}
-          restore-keys: round-built-${{ matrix.part }}-
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=round-built-${{ matrix.part }}&per_page=30" \
+            --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.created_at) | last | .id // ""')
+          [ -n "$id" ] || { echo "Nothing kept: everything is built"; exit 0; }
+          mkdir -p .round/cache
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > .round/kept.zip
+          unzip -q .round/kept.zip -d .round/cache
+          rm .round/kept.zip
       - name: Unpack it
         if: env.RUST
         env:
@@ -209,11 +227,16 @@ jobs:
         env:
           AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
         run: $TOOL/scripts/cloud/round/rust-cache.sh seal built "$GITHUB_WORKSPACE/.round/cache"
-      - uses: actions/cache/save@v4
+      - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && steps.built.outputs.new }}
         with:
+          name: round-built-${{ matrix.part }}
           path: ${{ github.workspace }}/.round/cache
-          key: round-built-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          include-hidden-files: true
+          overwrite: true
+          compression-level: 0
+          retention-days: 7
 
   # The Rust add-on that the server loads, as it ships, for the browser tests: they test what people run
   addon:
@@ -267,6 +290,11 @@ jobs:
             --jq '.actions_caches[] | [.id, .ref, .key, .size_in_bytes] | @tsv' > caches.tsv
           awk -F'\t' '{ n = $3; sub(/-[0-9]+-[0-9]+$/, "", n) } n ~ /^round-/ && (seen[$2 " " n]++ || (ENVIRON["GITHUB_REF"] == "refs/heads/main" && $2 != "refs/heads/main")) { print $1 }' caches.tsv \
             | while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" --silent && echo "one older cache gone"; done
+          for part in rust-ui rust-desktop rust-sheet rust-server rust-rest addon; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=round-built-$part&per_page=100" \
+              --jq '[.artifacts[] | select(.expired | not)] | sort_by(.created_at) | reverse | .[2:][] | .id' \
+              | while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" --silent && echo "one older build of $part gone"; done
+          done
           awk -F'\t' '{ kind = $3 ~ /^round-/ ? "the round" : "the installer"; mb[kind] += $4 / 1e6; n[kind]++ } END { for (k in mb) printf "%s: %d MB in %d\n", k, mb[k], n[k] }' caches.tsv
 
   report:
