@@ -1,0 +1,169 @@
+# A WORKFLOW OF THE PUBLIC REPOSITORY folio-releases (.github/workflows/mac.yml).
+# The source of truth is apps/desktop/release/mac.yml in the private repository agentic-office;
+# copy a change by hand, like build.yml.
+#
+# Builds the Mac app (one universal app, Apple silicon and Intel) of a version that is out for
+# Windows already, and adds it to that release and its latest.json. build.yml asks for it when it has
+# published a version. A run of its own, because GitHub often has no Mac free for a quarter of an hour
+# or more, and a new Windows version waited for that. One at a time, and only the newest waiting one
+# is kept. The rules on what may be public are in build.yml.
+name: Build the Mac app of Ambo
+run-name: Ambo ${{ github.event.client_payload.version || inputs.version }} for Mac
+
+on:
+  repository_dispatch:
+    types: [folio-mac]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit of agentic-office the version was built from (the full 40 characters)
+        required: true
+      version:
+        description: Version that is out for Windows (like 0.1.57)
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: folio-mac
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: lucasjansportbrewcold/agentic-office
+  FOLIO_SHA: ${{ github.event.client_payload.sha || inputs.sha }}
+  FOLIO_VERSION: ${{ github.event.client_payload.version || inputs.version }}
+  PUBLISH: 'true'
+  AMBO_TAURI_CLI: 2.13.1
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check what is asked for
+        run: |
+          [[ "$FOLIO_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::not a commit: $FOLIO_SHA"; exit 1; }
+          [[ "$FOLIO_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version: $FOLIO_VERSION"; exit 1; }
+
+  macos:
+    needs: check
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.FOLIO_SHA }}
+          token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install the components
+        run: npm ci --no-audit --no-fund
+
+      - name: Build the web app
+        run: npm run build
+
+      - name: Bundle the server
+        run: node apps/desktop/scripts/bundle-server.mjs
+
+      # the Node of both kinds of Mac in one file, the same version as the one building here
+      - name: Add Node itself (Apple silicon and Intel)
+        run: |
+          v="$(node --version)"
+          work="$(mktemp -d)"
+          for arch in arm64 x64; do
+            curl -fsSL "https://nodejs.org/dist/$v/node-$v-darwin-$arch.tar.gz" | tar -xz -C "$work"
+          done
+          mkdir -p apps/desktop/dist/node
+          lipo -create "$work/node-$v-darwin-arm64/bin/node" "$work/node-$v-darwin-x64/bin/node" -output apps/desktop/dist/node/node
+          cp "$work/node-$v-darwin-arm64/LICENSE" apps/desktop/dist/node/LICENSE
+          # one signature for the joined file (ad hoc, like the app around it)
+          codesign --force --sign - apps/desktop/dist/node/node
+          lipo apps/desktop/dist/node/node -verify_arch arm64 x86_64
+          apps/desktop/dist/node/node --version
+
+      - name: Check that the bundled server runs with it
+        run: node apps/desktop/scripts/smoke.mjs apps/desktop/dist/node/node
+
+      - name: Add the Rust targets of both kinds of Mac
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Set the version
+        run: node apps/desktop/scripts/release.mjs config
+
+      - name: Build the app
+        working-directory: apps/desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: npx --yes "@tauri-apps/cli@$AMBO_TAURI_CLI" build --target universal-apple-darwin --config dist/tauri.release.conf.json
+
+      - name: Start the app, look at it, close it
+        run: bash apps/desktop/scripts/smoke-app-macos.sh apps/desktop/dist/app-window-macos.png
+
+      - name: Name the update after its version
+        run: node apps/desktop/scripts/release.mjs collect-macos
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: app-window-macos
+          path: apps/desktop/dist/app-window-macos.png
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ambo-macos
+          path: apps/desktop/dist/macos/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: macos
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.FOLIO_SHA }}
+          token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: |
+            apps/desktop/scripts/release.mjs
+            apps/desktop/src-tauri/tauri.conf.json
+          sparse-checkout-cone-mode: false
+          path: source
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ambo-macos
+          path: out
+
+      # latest.json last, so no Mac is sent to a file that is not there yet
+      - name: Add it to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          update="Ambo_${FOLIO_VERSION}_universal.app.tar.gz"
+          node ../source/apps/desktop/scripts/release.mjs check-signature "$update"
+          gh release download "v$FOLIO_VERSION" --pattern latest.json --repo "$GITHUB_REPOSITORY"
+          node ../source/apps/desktop/scripts/release.mjs add-macos .
+          cp "Ambo_${FOLIO_VERSION}_universal.dmg" Ambo-macOS.dmg
+          cp "Ambo_${FOLIO_VERSION}_universal.dmg" Folio-macOS.dmg
+          printf '%s\n' "Ambo $FOLIO_VERSION. An installed Ambo (or Folio) updates itself. For a first install:" "" \
+            "- **Windows**: Ambo-Windows-setup.exe" "- **Mac** (Apple silicon and Intel): Ambo-macOS.dmg" "" "(Folio-Windows-setup.exe and Folio-macOS.dmg are the same files, for old links.)" > notes.md
+          gh release upload "v$FOLIO_VERSION" "$update" "Ambo_${FOLIO_VERSION}_universal.dmg" Ambo-macOS.dmg Folio-macOS.dmg --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "v$FOLIO_VERSION" latest.json --clobber --repo "$GITHUB_REPOSITORY"
+          # what build.yml knows this version's source by
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$FOLIO_VERSION" --jq .body | grep '^<!-- source ' >> notes.md || true
+          gh release edit "v$FOLIO_VERSION" --notes-file notes.md --repo "$GITHUB_REPOSITORY"

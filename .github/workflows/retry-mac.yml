@@ -3,18 +3,18 @@
 # agentic-office; copy a change by hand, like build.yml.
 #
 # GitHub sometimes has no Mac free: the macos job of a build is then cancelled after 15 minutes
-# without having started, and that version comes out for Windows only. This runs that job again
+# without having started, and that version stays for Windows only. This runs that job again
 # (at most twice), and Publish then adds the Mac files to the release that is already there.
 #
 # Only for that one reason, read from GitHub's own message on the job. A Mac build that started
 # and failed, a time-out and a run somebody cancelled stay red. Nothing is run again either when
 # a newer build was asked for: that one brings the Mac version, and a re-run would push it out of
-# the queue (the group folio-build of build.yml keeps one waiting build).
+# the queue (the group folio-mac of mac.yml keeps one waiting build).
 name: Try the Mac build again
 
 on:
   workflow_run:
-    workflows: [Build and publish Ambo]
+    workflows: [Build the Mac app of Ambo]
     types: [completed]
 
 permissions:
@@ -46,7 +46,7 @@ jobs:
               echo "The Mac job was cancelled for another reason: not run again"; exit 0
             fi
             # test builds are started by hand (workflow_dispatch) and publish nothing: not counted
-            newest=$(gh api "$api/actions/workflows/build.yml/runs?event=repository_dispatch&per_page=1" --jq '.workflow_runs[0].id // 0')
+            newest=$(gh api "$api/actions/workflows/mac.yml/runs?event=repository_dispatch&per_page=1" --jq '.workflow_runs[0].id // 0')
             if [ "$newest" -gt "$RUN" ]; then echo "Build $newest is newer and brings the Mac version"; exit 0; fi
             attempt=$((attempt + 1))
             echo "GitHub had no Mac free: attempt $attempt of $MAX_ATTEMPTS"

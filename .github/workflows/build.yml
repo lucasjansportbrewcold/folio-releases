@@ -2,19 +2,33 @@
 # The source of truth is apps/desktop/release/build.yml in the private repository agentic-office;
 # a change there is copied to folio-releases by hand (apps/desktop/README.md, "How a version is made").
 #
-# Builds Ambo for Windows and for Mac (one universal app, Apple silicon and Intel) from the
-# private source, and publishes both as one release: v<version> with the installers, the updates
-# and latest.json, which every installed Ambo reads. It runs here, in a public repository,
-# because Actions minutes of public repositories are free (Mac minutes count ten times in a
-# private one).
+# Builds Ambo for Windows from the private source, tests it, and publishes it as one release:
+# v<version> with the installer and latest.json, which every installed Ambo reads. The Mac app comes
+# after it, in a run of its own (mac.yml), and is added to that release: Windows does not wait for it.
+# It runs here, in a public repository, because Actions minutes of public repositories are free.
+#
+# Two kinds of run (client_payload.mode):
+#   prepare  a bundle of changes that is still being tested in agentic-office: build and test the
+#            installer it will become, publish nothing
+#   publish  a merge into main. When the very same source was prepared, its tested installer is signed
+#            and published, a minute or two after the merge. Otherwise it is built and tested first.
+# "The same source" is the key: a SHA-256 over the git hashes of everything a build can read.
+#
+# How it is quick: each Rust program is built on a Linux machine of its own (windows/rust.sh, for
+# Windows, with Microsoft's libraries) on top of what an earlier build compiled; what Node runs is made
+# on Windows, because the compiled code in it works only there; the installer is put together on
+# Linux with files packed beforehand (windows/installer.sh); and four Windows machines test it.
 #
 # What may be public here and what may not:
 #  - the source is checked out with FOLIO_SOURCE_TOKEN (read-only, agentic-office only) and is
-#    never uploaded: the only artifacts are the installers (published anyway) and a screenshot;
-#  - nothing is cached: no cache of this public repository holds anything built from the source;
+#    never uploaded: the only artifacts are the installer, its parts (published in it anyway) and
+#    screenshots;
+#  - what is cached is sealed (windows/sealed.sh): encrypted, and refused when somebody changed it;
 #  - it starts only from agentic-office (repository_dispatch) or from someone who may write to
 #    this repository (Run workflow); there is no pull_request trigger, so a fork can not start it
 #    with the secrets;
+#  - the update key is given to one step of one job, which runs no code of the build: `Sign` in
+#    publish. Only a commit that is on main is published;
 #  - the logs are public: a failing compile can show a few lines of code in them. (The installers
 #    contain the bundled server as JavaScript anyway.)
 #
@@ -22,6 +36,8 @@
 #   FOLIO_SOURCE_TOKEN         fine-grained token that may read agentic-office (Contents: read)
 #   TAURI_SIGNING_PRIVATE_KEY  the private half of the update key (public half in tauri.conf.json)
 name: Build and publish Ambo
+# publish looks for the prepare run of the same key by this name
+run-name: Ambo ${{ github.event.client_payload.version || inputs.version }} ${{ github.event.client_payload.mode || (inputs.test_only && 'test') || 'publish' }} ${{ github.event.client_payload.key }}
 
 on:
   repository_dispatch:
@@ -35,40 +51,246 @@ on:
         description: Version, higher than the newest release (like 0.1.57)
         required: true
       test_only:
-        description: Only build for Windows and run the migration test; publish nothing (a branch can be tried this way)
+        description: Only build for Windows and test it; publish nothing (a branch can be tried this way)
         type: boolean
         default: false
 
 permissions:
   contents: read
 
-# one build at a time; a newer one waits (only the newest waiting one is kept)
+# a newer push to the same bundle stops its older build; every other run has a group of its own
 concurrency:
-  group: folio-build${{ inputs.test_only && '-test' || '' }}
-  cancel-in-progress: false
+  group: folio-build-${{ github.event.client_payload.bundle || github.run_id }}
+  cancel-in-progress: true
 
 env:
   SOURCE_REPO: lucasjansportbrewcold/agentic-office
   FOLIO_SHA: ${{ github.event.client_payload.sha || inputs.sha }}
   FOLIO_VERSION: ${{ github.event.client_payload.version || inputs.version }}
-  PUBLISH: ${{ inputs.test_only && 'false' || 'true' }}
+  MODE: ${{ github.event.client_payload.mode || (inputs.test_only && 'test') || 'publish' }}
+  # signed in publish, not while building
+  PUBLISH: 'false'
   AMBO_RELEASE_NAMES: '1'
+  AMBO_TAURI_CLI: 2.13.1
 
 jobs:
-  check:
+  # What is asked for, and whether it was built already
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      ready: ${{ steps.prepared.outputs.ready }}
+      run: ${{ steps.prepared.outputs.run }}
+      out: ${{ steps.prepared.outputs.out }}
+      key: ${{ steps.key.outputs.key }}
     steps:
       - name: Check what is asked for
         run: |
           [[ "$FOLIO_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::not a commit: $FOLIO_SHA"; exit 1; }
           [[ "$FOLIO_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version: $FOLIO_VERSION"; exit 1; }
-          echo "Ambo $FOLIO_VERSION from $FOLIO_SHA"
+          [[ "$MODE" =~ ^(prepare|publish|test)$ ]] || { echo "::error::not a mode: $MODE"; exit 1; }
+          echo "Ambo $FOLIO_VERSION from $FOLIO_SHA ($MODE)"
 
-  windows:
-    needs: check
+      - name: Only what is on main is published
+        if: env.MODE == 'publish'
+        env:
+          GH_TOKEN: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+        run: |
+          status=$(gh api "repos/$SOURCE_REPO/compare/main...$FOLIO_SHA" --jq .status)
+          [[ "$status" = identical || "$status" = behind ]] || { echo "::error::$FOLIO_SHA is not on main ($status)"; exit 1; }
+
+      # The same sum as in .github/workflows/desktop.yml, which names a prepare run after it
+      - name: The key of this source
+        id: key
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+          ASKED: ${{ github.event.client_payload.key }}
+        run: |
+          key=$(gh api "repos/$SOURCE_REPO/git/trees/$FOLIO_SHA" --jq '[.tree[] | select(.path | test("\\.md$|^(docs|briefs|anti-slop|conformance|e2e|out|\\.claude|\\.github)$") | not) | "\(.path) \(.sha)"] | sort | join("\n")' | sha256sum | cut -c1-32)
+          echo "The key of this source: $key"
+          [ "$MODE" != prepare ] || [ "$key" = "$ASKED" ] || { echo "::error::asked for as $ASKED"; exit 1; }
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      # Only runs of this workflow that agentic-office asked for count: a pull request from a fork can
+      # start a run that calls itself the same, but not with this event
+      - name: Was this source built and tested already?
+        id: prepared
+        if: env.MODE == 'publish'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          key: ${{ steps.key.outputs.key }}
+        run: |
+          # two merges in a row can be the same source (a change to the documentation), and watch.yml can
+          # have asked for this one already
+          if gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .body | grep -qF "<!-- source $key -->"; then
+            echo "This source is out already"; echo "out=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          for _ in $(seq 240); do
+            found=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?event=repository_dispatch&per_page=60" \
+              --jq "[.workflow_runs[] | select(.head_repository.full_name == \"$GITHUB_REPOSITORY\" and (.display_title | endswith(\" prepare $key\"))) | select(.status != \"completed\" or .conclusion == \"success\")][0] | select(. != null) | \"\(.id) \(.status) \(.display_title)\"")
+            [ -n "$found" ] || { echo "Not prepared: built and tested now"; exit 0; }
+            read -r run status _ version _ <<< "$found"
+            [ "$status" = completed ] && break
+            echo "Run $run is still preparing it"; sleep 10
+          done
+          [ "$status" = completed ] || exit 0
+          echo "Prepared as $version: https://github.com/$GITHUB_REPOSITORY/actions/runs/$run"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          # its version is in it, and must be newer than the one people have. When it is not, its Rust
+          # programs and server are used in an installer of a new version
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name | ltrimstr("v")')
+          if [ "$version" != "$latest" ] && [ "$(printf '%s\n' "$version" "$latest" | sort -V | tail -1)" = "$version" ]; then
+            echo "ready=$version" >> "$GITHUB_OUTPUT"
+          else
+            echo "$latest is out already: a new installer around the same programs"
+          fi
+
+  rust:
+    needs: plan
+    if: needs.plan.outputs.run == '' && needs.plan.outputs.out == ''
+    name: rust (${{ matrix.product }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        product: [native, print, server, core, tools]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.FOLIO_SHA }}
+          token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - name: Tools
+        run: |
+          # GitHub's image has them all; another one gets them here
+          ls /usr/lib/llvm-*/bin/{lld-link,llvm-rc} > /dev/null 2>&1 || { sudo apt-get update -qq; sudo apt-get install -y -qq clang-18 lld-18 llvm-18 > /dev/null; }
+
+      - name: What an earlier build compiled
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/cache/restored
+          key: sealed-${{ matrix.product }}-${{ github.run_id }}
+          restore-keys: sealed-${{ matrix.product }}-
+
+      - name: Build ${{ matrix.product }} for Windows
+        env:
+          AMBO_CACHE: ${{ runner.temp }}/cache
+          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+        run: |
+          apps/desktop/release/windows/rust.sh ${{ matrix.product }} out/parts
+          apps/desktop/release/windows/pack.py out/packed out/parts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ambo-part-${{ matrix.product }}
+          path: out
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+      - name: Keep what was compiled for the next build
+        run: mv "$RUNNER_TEMP/cache/restored" "$RUNNER_TEMP/cache/old" 2>/dev/null || true; mv "$RUNNER_TEMP/cache/new" "$RUNNER_TEMP/cache/restored"
+      - uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/cache/restored
+          key: sealed-${{ matrix.product }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # The program itself (Tauri): the only one with the version in it
+  shell:
+    needs: plan
+    if: needs.plan.outputs.ready == '' && needs.plan.outputs.out == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        product: [shell]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.FOLIO_SHA }}
+          token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - name: Tools
+        run: |
+          # GitHub's image has them all; another one gets them here
+          ls /usr/lib/llvm-*/bin/{lld-link,llvm-rc} > /dev/null 2>&1 || { sudo apt-get update -qq; sudo apt-get install -y -qq clang-18 lld-18 llvm-18 > /dev/null; }
+
+      - name: What an earlier build compiled
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/cache/restored
+          key: sealed-${{ matrix.product }}-${{ github.run_id }}
+          restore-keys: sealed-${{ matrix.product }}-
+
+      - name: Set the version
+        run: node apps/desktop/scripts/release.mjs config
+      # its resources are put in by the installer; tauri only asks that the folders are there
+      - name: Build the program
+        env:
+          AMBO_CACHE: ${{ runner.temp }}/cache
+          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+        run: |
+          mkdir -p apps/desktop/dist/{server,node,native}
+          apps/desktop/release/windows/rust.sh shell out/shell
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ambo-part-${{ matrix.product }}
+          path: out
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+      - name: Keep what was compiled for the next build
+        run: mv "$RUNNER_TEMP/cache/restored" "$RUNNER_TEMP/cache/old" 2>/dev/null || true; mv "$RUNNER_TEMP/cache/new" "$RUNNER_TEMP/cache/restored"
+      - uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/cache/restored
+          key: sealed-${{ matrix.product }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # GitHub keeps 10 GB for all caches of this repository together and drops the oldest, also those of
+  # the test rounds (round.yml). One set of these is 3 GB, so only the newest of each program stays
+  tidy:
+    needs: [rust, shell]
+    if: ${{ !cancelled() && needs.shell.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      actions: write
+    steps:
+      - name: Drop what older builds compiled
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # a trial on a branch leaves the caches of main alone; main also drops those of trials
+          gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=sealed-&per_page=100&sort=created_at&direction=desc" \
+            --jq '.actions_caches[] | "\(.id) \(.ref) \(.key) \(.size_in_bytes)"' > caches
+          declare -A kept
+          while read -r id ref key size; do
+            product=$(cut -d- -f2 <<< "$key")
+            if [ "$ref" = "$GITHUB_REF" ] && [ -z "${kept[$product]:-}" ]; then kept[$product]=1; echo "kept $key ($((size / 1000000)) MB)"; continue; fi
+            [ "$ref" = "$GITHUB_REF" ] || [ "$GITHUB_REF" = refs/heads/main ] || continue
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" && echo "dropped $key ($((size / 1000000)) MB)"
+          done < caches
+
+  # What Node runs, with Node itself. On Windows: V8's compiled code (folio-main.cache) made on
+  # another system is refused there, and @napi-rs/canvas is Windows' own
+  server:
+    needs: plan
+    if: needs.plan.outputs.run == '' && needs.plan.outputs.out == ''
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -88,7 +310,10 @@ jobs:
         run: npm run build
 
       - name: Bundle the server
-        run: node apps/desktop/scripts/bundle-server.mjs
+        run: node apps/desktop/scripts/bundle-server.mjs --no-native
+
+      - name: Add the models that read scans
+        run: node scripts/ocr-models.mjs apps/desktop/dist/server/ocr
 
       - name: Add Node itself
         shell: pwsh
@@ -99,89 +324,31 @@ jobs:
           if (Test-Path $license) { Copy-Item $license apps/desktop/dist/node/LICENSE }
           apps/desktop/dist/node/node.exe --version
 
+      # the icon File Explorer shows for Ambo Drive, beside its helper (docs/ambo-drive.md §12)
+      - name: Add the icon of Ambo Drive
+        run: cp apps/desktop/src-tauri/icons/icon.ico apps/desktop/dist/node/ambo-drive.ico
+
       - name: Check that the bundled server runs with it
         run: node apps/desktop/scripts/smoke.mjs apps/desktop/dist/node/node.exe
 
-      # Ambo's native window (rust/crates/folio-desktop, on Rune), shipped as native\ambo-app.exe
-      # beside the shell (tauri.windows.conf.json); commits from before it have no such crate
-      - name: Build the native window
-        shell: pwsh
-        run: |
-          if (-not (Test-Path rust/crates/folio-desktop/src/host.rs)) { Write-Host "no native window in this commit"; exit 0 }
-          Push-Location rust
-          cargo build --release --locked -p folio-desktop
-          Pop-Location
-          New-Item -ItemType Directory -Force apps/desktop/dist/native | Out-Null
-          Copy-Item rust/target/release/folio.exe apps/desktop/dist/native/ambo-app.exe
-          (Get-Item apps/desktop/dist/native/ambo-app.exe).Length
-
-      # Ambo Drive in File Explorer (docs/ambo-drive.md §12): the Cloud Files helper and the icon
-      # Explorer shows, beside the bundled node.exe, where the server looks for them
-      - name: Build the File Explorer helper
-        shell: pwsh
-        run: |
-          if (-not (Test-Path rust/crates/ambo-cloud/src/windows_impl.rs)) { Write-Host "no File Explorer helper in this commit"; exit 0 }
-          Push-Location rust
-          cargo build --release --locked -p ambo-cloud
-          Pop-Location
-          Copy-Item rust/target/release/ambo-cloud.exe apps/desktop/dist/node/ambo-cloud.exe
-          Copy-Item apps/desktop/src-tauri/icons/icon.ico apps/desktop/dist/node/ambo-drive.ico
-          (Get-Item apps/desktop/dist/node/ambo-cloud.exe).Length
-
-      - name: Set the version
-        run: node apps/desktop/scripts/release.mjs config
-
-      - name: Build the installer
-        working-directory: apps/desktop
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
-        run: npx --yes @tauri-apps/cli@2 build --config dist/tauri.release.conf.json
-
-      - name: Start the app, look at it, close it
-        shell: pwsh
-        run: apps/desktop/scripts/smoke-app.ps1
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: app-window-windows
-          path: apps/desktop/dist/app-window*.png
-          if-no-files-found: ignore
-          retention-days: 7
-
       - uses: actions/upload-artifact@v4
         with:
-          name: ambo-windows
+          name: ambo-part-server-node
           path: |
-            apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe
-            apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe.sig
+            apps/desktop/dist/server
+            apps/desktop/dist/node
           if-no-files-found: error
+          compression-level: 1
           retention-days: 3
 
-      # a test build older than the published version: "Update now" in the native window installs
-      # the published one and Ambo opens again (any other build skips it)
-      - name: Update from inside the native window
-        shell: powershell
-        run: |
-          if (-not (Test-Path apps/desktop/scripts/test-native-update.ps1)) { Write-Host "no update test in this commit"; exit 0 }
-          $setup = Get-ChildItem apps/desktop/src-tauri/target/release/bundle/nsis -Filter '*_x64-setup.exe' | Select-Object -First 1
-          & apps/desktop/scripts/test-native-update.ps1 -Setup $setup.FullName
-          exit $LASTEXITCODE
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: native-update-windows
-          path: apps/desktop/dist/native-update
-          if-no-files-found: ignore
-          retention-days: 7
-
-  macos:
-    needs: check
-    if: ${{ !inputs.test_only }}
-    runs-on: macos-latest
-    timeout-minutes: 60
+  installer:
+    needs: [plan, rust, shell, server]
+    if: ${{ !cancelled() && needs.shell.result == 'success' && (needs.plan.outputs.run != '' || (needs.rust.result == 'success' && needs.server.result == 'success')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -190,86 +357,60 @@ jobs:
           token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - name: NSIS
+        uses: actions/cache@v4
         with:
-          node-version: 22
+          path: ~/ambo-nsis
+          key: nsis-3.13-${{ hashFiles('apps/desktop/release/windows/packed.patch') }}
 
-      - name: Install the components
-        run: npm ci --no-audit --no-fund
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ambo-part-{native,print,server,core,tools}
+          path: parts
+          merge-multiple: true
+          run-id: ${{ needs.plan.outputs.run || github.run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ambo-part-server-node
+          path: apps/desktop/dist
+          run-id: ${{ needs.plan.outputs.run || github.run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ambo-part-shell
+          path: program
 
-      - name: Build the web app
-        run: npm run build
-
-      - name: Bundle the server
-        run: node apps/desktop/scripts/bundle-server.mjs
-
-      # the Node of both kinds of Mac in one file, the same version as the one building here
-      - name: Add Node itself (Apple silicon and Intel)
+      - name: Put the installer together
         run: |
-          v="$(node --version)"
-          work="$(mktemp -d)"
-          for arch in arm64 x64; do
-            curl -fsSL "https://nodejs.org/dist/$v/node-$v-darwin-$arch.tar.gz" | tar -xz -C "$work"
-          done
-          mkdir -p apps/desktop/dist/node
-          lipo -create "$work/node-$v-darwin-arm64/bin/node" "$work/node-$v-darwin-x64/bin/node" -output apps/desktop/dist/node/node
-          cp "$work/node-$v-darwin-arm64/LICENSE" apps/desktop/dist/node/LICENSE
-          # one signature for the joined file (ad hoc, like the app around it)
-          codesign --force --sign - apps/desktop/dist/node/node
-          lipo apps/desktop/dist/node/node -verify_arch arm64 x86_64
-          apps/desktop/dist/node/node --version
-
-      - name: Check that the bundled server runs with it
-        run: node apps/desktop/scripts/smoke.mjs apps/desktop/dist/node/node
-
-      - name: Add the Rust targets of both kinds of Mac
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-
-      - name: Set the version
-        run: node apps/desktop/scripts/release.mjs config
-
-      - name: Build the app
-        working-directory: apps/desktop
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
-        run: npx --yes @tauri-apps/cli@2 build --target universal-apple-darwin --config dist/tauri.release.conf.json
-
-      - name: Start the app, look at it, close it
-        run: bash apps/desktop/scripts/smoke-app-macos.sh apps/desktop/dist/app-window-macos.png
-
-      - name: Name the update after its version
-        run: node apps/desktop/scripts/release.mjs collect-macos
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: app-window-macos
-          path: apps/desktop/dist/app-window-macos.png
-          if-no-files-found: ignore
-          retention-days: 7
+          { command -v scons && command -v unzip && command -v 7z; } || { sudo apt-get update -qq; sudo apt-get install -y -qq scons unzip p7zip-full > /dev/null; }
+          cp -r parts/parts/. apps/desktop/dist/
+          mkdir -p packed && mv parts/packed/* packed/
+          node apps/desktop/scripts/release.mjs config
+          apps/desktop/release/windows/installer.sh program/shell/Ambo.exe packed out
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ambo-macos
-          path: apps/desktop/dist/macos/
+          name: ambo-windows
+          path: out/*-setup.exe
           if-no-files-found: error
+          compression-level: 0
           retention-days: 3
 
-  # An installed Folio (and later Ambo) must come through the update: on a clean Windows machine
-  # install the last Folio release, make documents with saved versions and shortcuts, then run
-  # this build's installer exactly as the updater starts it, once with an AI tool's bridge holding
-  # the old data folder (apps/desktop/scripts/test-folio-to-ambo.ps1, docs/ambo-rename.md §7).
-  # Nothing is published when it fails. A commit without the script (older than the rename)
-  # passes this job.
-  migration:
-    needs: windows
+  # The installer as a person gets it, on clean Windows machines: Ambo starts, shows its window, saves
+  # and stops; the server and the Rust core work; and an installed Folio comes through the update
+  # (scripts/test-folio-to-ambo.ps1, docs/ambo-rename.md §7), once with an AI tool's bridge holding
+  # the old data folder. Nothing is published when one of them fails.
+  test:
+    needs: installer
+    if: ${{ !cancelled() && needs.installer.result == 'success' }}
+    name: test (${{ matrix.what }})
     runs-on: windows-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        bridge: [false, true]
+        what: [app, update, folio, folio-with-bridge]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -277,110 +418,144 @@ jobs:
           ref: ${{ env.FOLIO_SHA }}
           token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
           persist-credentials: false
-          sparse-checkout: apps/desktop/scripts/test-folio-to-ambo.ps1
-          sparse-checkout-cone-mode: false
+          sparse-checkout: apps/desktop/scripts
           path: source
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: ambo-windows
+          name: ambo-windows
           path: setup
-          merge-multiple: true
+
+      - name: Start the app, look at it, close it
+        if: matrix.what == 'app'
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem setup -Filter '*_x64-setup.exe' | Select-Object -First 1).FullName
+          source/apps/desktop/scripts/smoke-app.ps1 -Setup $setup -Screenshot results/app-window.png
+          $ambo = Join-Path $env:LOCALAPPDATA 'Ambo'
+          # Node must be able to load the Rust core: the server would go on without it and say nothing
+          & "$ambo/node/node.exe" -e 'const m = { exports: {} }; process.dlopen(m, process.argv[1]); if (!m.exports.buildSheets) throw new Error("no buildSheets")' "$ambo/server/folio_node.dll"
+          if ($LASTEXITCODE) { throw 'Node can not load the Rust core' }
+          & "$ambo/node/node.exe" source/apps/desktop/scripts/smoke.mjs "$ambo/node/node.exe" "$ambo/server"
+          if ($LASTEXITCODE) { throw 'the bundled server does not work' }
+
+      # a test build older than the published version: "Update now" in the native window installs
+      # the published one and Ambo opens again (any other build skips it)
+      - name: Update from inside the native window
+        if: matrix.what == 'update'
+        shell: powershell
+        run: |
+          $setup = Get-ChildItem setup -Filter '*_x64-setup.exe' | Select-Object -First 1
+          & source/apps/desktop/scripts/test-native-update.ps1 -Setup $setup.FullName -Results results
+          exit $LASTEXITCODE
 
       # the last Folio to update from: kept as a release of the private source repository, because
       # the public releases of Folio carry its source and were taken down
       - name: Get the last Folio installer
+        if: startsWith(matrix.what, 'folio')
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.FOLIO_SOURCE_TOKEN }}
         run: gh release download test-baseline-folio --repo "$SOURCE_REPO" --pattern '*.exe' --dir baseline
 
       - name: Update an installed Folio to this build
+        if: startsWith(matrix.what, 'folio')
         shell: powershell
         env:
           AMBO_MIGRATION_TEST_ACCOUNT: '1'
         run: |
           $script = 'source\apps\desktop\scripts\test-folio-to-ambo.ps1'
-          if (-not (Test-Path $script)) { Write-Host 'no migration test in this commit'; exit 0 }
           $setup = Get-ChildItem setup -Filter '*_x64-setup.exe' | Select-Object -First 1
-          $results = "migration-results"
           $folio = Get-ChildItem baseline -Filter '*.exe' | Select-Object -First 1
-          if ('${{ matrix.bridge }}' -eq 'true') { & $script -FolioSetup $folio.FullName -AmboSetup $setup.FullName -Results $results -WithBridge } else { & $script -FolioSetup $folio.FullName -AmboSetup $setup.FullName -Results $results }
+          if ('${{ matrix.what }}' -eq 'folio-with-bridge') { & $script -FolioSetup $folio.FullName -AmboSetup $setup.FullName -Results results -WithBridge } else { & $script -FolioSetup $folio.FullName -AmboSetup $setup.FullName -Results results }
           $code = $LASTEXITCODE
-          Get-Content "$results\summary.txt"
+          Get-Content "results\summary.txt"
           exit $code
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: migration-results-bridge-${{ matrix.bridge }}
-          path: migration-results
+          name: test-results-${{ matrix.what }}
+          path: results
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 7
 
-  # one release with what was built; a Mac build that failed does not hold back Windows, a failed
-  # migration test does
   publish:
-    needs: [windows, macos, migration]
-    if: always() && !inputs.test_only && needs.windows.result == 'success' && needs.migration.result == 'success'
+    needs: [plan, installer, test]
+    if: ${{ !cancelled() && (github.event.client_payload.mode || (inputs.test_only && 'test') || 'publish') == 'publish' && needs.plan.result == 'success' && needs.plan.outputs.out == '' && (needs.plan.outputs.ready != '' || needs.test.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # one at a time, and the newest waiting one is kept
+    concurrency:
+      group: folio-publish
+      cancel-in-progress: false
     permissions:
-      contents: write
+      contents: write   # the release, and the start of mac.yml
+      actions: read
+    env:
+      VERSION: ${{ needs.plan.outputs.ready || github.event.client_payload.version || inputs.version }}
     steps:
-      # only the release script, not the source
+      # only what is needed here, not the source
       - uses: actions/checkout@v4
         with:
           repository: ${{ env.SOURCE_REPO }}
           ref: ${{ env.FOLIO_SHA }}
           token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
           persist-credentials: false
-          sparse-checkout: apps/desktop/scripts/release.mjs
+          sparse-checkout: |
+            apps/desktop/scripts/release.mjs
+            apps/desktop/src-tauri/tauri.conf.json
           sparse-checkout-cone-mode: false
           path: source
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: ambo-*
+          name: ambo-windows
           path: out
-          merge-multiple: true
+          run-id: ${{ needs.plan.outputs.ready != '' && needs.plan.outputs.run || github.run_id }}
+          github-token: ${{ github.token }}
 
-      - name: Publish
+      - name: Is it still newer than what is out?
+        id: newer
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          node source/apps/desktop/scripts/release.mjs manifest out
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name | ltrimstr("v")')
+          if [ "$VERSION" = "$latest" ] || [ "$(printf '%s\n' "$VERSION" "$latest" | sort -V | tail -1)" != "$VERSION" ]; then
+            echo "::notice::$latest is out already: $VERSION is not published"; exit 0
+          fi
+          echo "yes=true" >> "$GITHUB_OUTPUT"
+
+      # the only step with the update key. The signature is checked with the key installed copies have
+      - name: Sign
+        if: steps.newer.outputs.yes == 'true'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: |
+          npx --yes "@tauri-apps/cli@$AMBO_TAURI_CLI" signer sign "out/Ambo_${VERSION}_x64-setup.exe" > /dev/null
+          node source/apps/desktop/scripts/release.mjs check-signature "out/Ambo_${VERSION}_x64-setup.exe"
+
+      - name: Publish
+        if: steps.newer.outputs.yes == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FOLIO_VERSION=$VERSION node source/apps/desktop/scripts/release.mjs manifest out
           cd out
-          shopt -s nullglob
-          # the versioned files are Ambo_<v>_* since 6 Dec 2026 and Folio_<v>_* in a build of an
-          # older commit (docs/ambo-rename.md §5); the downloads are the Ambo names plus Folio
-          # copies for old links
-          setup=(Ambo_*_x64-setup.exe); [ ${#setup[@]} -gt 0 ] || setup=(Folio_*_x64-setup.exe)
-          dmg=(Ambo_*_universal.dmg); [ ${#dmg[@]} -gt 0 ] || dmg=(Folio_*_universal.dmg)
-          update=(Ambo_*_universal.app.tar.gz); [ ${#update[@]} -gt 0 ] || update=(Folio_*_universal.app.tar.gz)
-          cp "${setup[0]}" Ambo-Windows-setup.exe
-          cp "${setup[0]}" Folio-Windows-setup.exe
-          files=("${setup[0]}" "${update[@]}" latest.json Ambo-Windows-setup.exe Folio-Windows-setup.exe)
-          mac="no Mac version this time (its build failed)"
-          if [ ${#dmg[@]} -gt 0 ]; then
-            cp "${dmg[0]}" Ambo-macOS.dmg
-            cp "${dmg[0]}" Folio-macOS.dmg
-            files+=("${dmg[0]}" Ambo-macOS.dmg Folio-macOS.dmg)
-            mac="**Mac** (Apple silicon and Intel): Ambo-macOS.dmg"
-          fi
-          printf '%s\n' "Ambo $FOLIO_VERSION. An installed Ambo (or Folio) updates itself. For a first install:" "" \
-            "- **Windows**: Ambo-Windows-setup.exe" "- $mac" "" "(Folio-Windows-setup.exe and Folio-macOS.dmg are the same files, for old links.)" > notes.md
-          # retry-mac.yml ran the Mac job again: the release is there, for Windows only. Add the
-          # Mac files, and latest.json last, so no Mac is sent to a file that is not there yet.
-          # Only beside the very same Windows build: any other second build of a version goes on to
-          # `release create`, which refuses it (its signature would not fit the published installer)
-          windows='.platforms["windows-x86_64"].signature // ""'
-          released=$(gh release download "v$FOLIO_VERSION" --pattern latest.json --output - --repo "$GITHUB_REPOSITORY" 2>/dev/null | jq -r "$windows" || true)
-          if [ -n "$released" ] && [ "$released" = "$(jq -r "$windows" latest.json)" ]; then
-            if [ ${#dmg[@]} -eq 0 ]; then echo "v$FOLIO_VERSION is out already, and there is still no Mac version"; exit 0; fi
-            gh release upload "v$FOLIO_VERSION" "${update[@]}" "${dmg[0]}" Ambo-macOS.dmg Folio-macOS.dmg --clobber --repo "$GITHUB_REPOSITORY"
-            gh release upload "v$FOLIO_VERSION" latest.json --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit "v$FOLIO_VERSION" --notes-file notes.md --repo "$GITHUB_REPOSITORY"
-            exit 0
-          fi
-          gh release create "v$FOLIO_VERSION" "${files[@]}" --repo "$GITHUB_REPOSITORY" --title "Ambo $FOLIO_VERSION" --notes-file notes.md
+          # the downloads are the Ambo names plus Folio copies for old links
+          cp "Ambo_${VERSION}_x64-setup.exe" Ambo-Windows-setup.exe
+          cp "Ambo_${VERSION}_x64-setup.exe" Folio-Windows-setup.exe
+          printf '%s\n' "Ambo $VERSION. An installed Ambo (or Folio) updates itself. For a first install:" "" \
+            "- **Windows**: Ambo-Windows-setup.exe" "- The Mac version follows (Ambo-macOS.dmg)" "" "(Folio-Windows-setup.exe is the same file, for old links.)" "" "<!-- source ${{ needs.plan.outputs.key }} -->" > notes.md
+          # refuses a version that is there already
+          gh release create "v$VERSION" "Ambo_${VERSION}_x64-setup.exe" latest.json Ambo-Windows-setup.exe Folio-Windows-setup.exe \
+            --repo "$GITHUB_REPOSITORY" --title "Ambo $VERSION" --notes-file notes.md
+
+      - name: Ask for the Mac version
+        if: steps.newer.outputs.yes == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jq -n --arg sha "$FOLIO_SHA" --arg version "$VERSION" '{event_type: "folio-mac", client_payload: {sha: $sha, version: $version}}' \
+            | gh api "repos/$GITHUB_REPOSITORY/dispatches" --input -
