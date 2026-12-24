@@ -1,0 +1,37 @@
+name: Tools trial
+on: { push: { branches: [claude/testronde-proef], paths: [.github/workflows/tools-trial.yml] } }
+permissions: { contents: read }
+jobs:
+  first:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy: { fail-fast: false, matrix: { part: [unit, browser] } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: lucasjansportbrewcold/agentic-office, ref: claude/project-thread-85qy7j, token: "${{ secrets.FOLIO_SOURCE_TOKEN }}", persist-credentials: false }
+      - id: tools
+        run: |
+          key=$(scripts/cloud/round/tools.sh key ${{ matrix.part }})
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "any=${key%-*}-" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with: { path: ~/round-debs, key: "round-debs-${{ steps.tools.outputs.key }}", restore-keys: "round-debs-${{ steps.tools.outputs.any }}" }
+      - run: time scripts/cloud/round/tools.sh install ${{ matrix.part }} ~/round-debs
+      - run: xmllint --version 2>&1 | head -1; soffice --version || true
+  second:
+    needs: first
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy: { fail-fast: false, matrix: { part: [unit, browser] } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: lucasjansportbrewcold/agentic-office, ref: claude/project-thread-85qy7j, token: "${{ secrets.FOLIO_SOURCE_TOKEN }}", persist-credentials: false }
+      - id: tools
+        run: |
+          key=$(scripts/cloud/round/tools.sh key ${{ matrix.part }})
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "any=${key%-*}-" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with: { path: ~/round-debs, key: "round-debs-${{ steps.tools.outputs.key }}", restore-keys: "round-debs-${{ steps.tools.outputs.any }}" }
+      - run: time scripts/cloud/round/tools.sh install ${{ matrix.part }} ~/round-debs
+      - run: xmllint --version 2>&1 | head -1; soffice --version || true
