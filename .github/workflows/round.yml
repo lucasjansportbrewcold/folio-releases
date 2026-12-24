@@ -4,8 +4,9 @@
 #
 # Every test of one commit of agentic-office, on many machines at once: types and lint, the unit tests,
 # the browser tests, `cargo test` of every crate, and the TypeScript tests on the Rust add-on. It runs
-# here because Actions minutes of public repositories are free. Started and read by
-# `node scripts/cloud/check.mjs round` in agentic-office, which also gives the commit its status.
+# here because Actions minutes of public repositories are free. Started by the job of
+# .github/workflows/round.yml in agentic-office, or by `node scripts/cloud/check.mjs round`, which also
+# reads the report. The report says so when this copy is not the same as its source.
 #
 # What may be public here and what may not:
 #  - the source is checked out with FOLIO_SOURCE_TOKEN (read-only, agentic-office only);
@@ -16,7 +17,7 @@
 #    (age, ML-KEM-768 with X25519), whose other half is not on GitHub;
 #  - it starts only from someone who may write to this repository; there is no pull_request trigger.
 name: Test round trial
-run-name: Round d518d5022eeb22167f4fcbd702657623514cb73d
+run-name: Round 920b8f36cf28521dc3bc901ab39942120c449976
 
 on:
   push:
@@ -26,12 +27,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: round-five
+  group: round-six
   cancel-in-progress: true
 
 env:
   SOURCE_REPO: lucasjansportbrewcold/agentic-office
-  ROUND_SHA: d518d5022eeb22167f4fcbd702657623514cb73d
+  ROUND_SHA: 920b8f36cf28521dc3bc901ab39942120c449976
   # the scripts of the round come from main, so a commit cannot change how it is judged
   ROUND_TOOL: claude/project-thread-85qy7j
   TOOL: .round/tool
@@ -297,6 +298,7 @@ jobs:
         run: |
           for f in sealed/*.seal; do $TOOL/apps/desktop/release/windows/sealed.sh open "${f%.seal}"; done
           $TOOL/apps/desktop/release/windows/sealed.sh open .round/history/sealed || true
+          curl -fsSL --retry 3 -o .round/public.yml "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/workflows/round.yml" || true
           node $TOOL/scripts/cloud/round/report.mjs || echo red > .round/red
           rm -rf .round/history
           $TOOL/apps/desktop/release/windows/sealed.sh seal .round/history/sealed .round/timings.json .round/rounds.json
