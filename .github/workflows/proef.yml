@@ -24,6 +24,7 @@ jobs:
           - { name: desktop-incr, pkg: '-p folio-desktop', incr: 'true' }
           - { name: desktop-incr64, pkg: '-p folio-desktop', incr: 'true', cgu: '64' }
           - { name: desktop-opt2, pkg: '-p folio-desktop', opt: '2' }
+          - { name: desktop-incr-threads, pkg: '-p folio-desktop', incr: 'true', threads: '4' }
           - { name: print-incr, pkg: '-p folio-print', incr: 'true' }
           - { name: http-plain, pkg: '-p folio-http --features folio-http/server' }
           - { name: http-incr, pkg: '-p folio-http --features folio-http/server', incr: 'true' }
@@ -53,9 +54,11 @@ jobs:
           INCR: ${{ matrix.incr }}
           OPT: ${{ matrix.opt }}
           CGU: ${{ matrix.cgu }}
+          THREADS: ${{ matrix.threads }}
         run: |
           sdk=$HOME/sdk; llvm=/usr/lib/llvm-18/bin; mkdir -p $sdk/bin
           printf '#!/bin/sh\nexec "%s/llvm-ml" --m64 "$@"\n' "$llvm" > $sdk/bin/ml64.exe; chmod +x $sdk/bin/ml64.exe
+          [ -x $llvm/clang-cl ] || ln -s $llvm/clang $sdk/bin/clang-cl
           export PATH="$sdk/bin:$llvm:$PATH"
           inc="/imsvc$sdk/crt/include /imsvc$sdk/sdk/include/ucrt /imsvc$sdk/sdk/include/um /imsvc$sdk/sdk/include/shared"
           export CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl AR_x86_64_pc_windows_msvc=llvm-lib
@@ -67,6 +70,7 @@ jobs:
           [ -z "$INCR" ] || export CARGO_PROFILE_RELEASE_INCREMENTAL=true
           [ -z "$OPT" ] || export CARGO_PROFILE_RELEASE_OPT_LEVEL=$OPT
           [ -z "$CGU" ] || export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$CGU
+          [ -z "$THREADS" ] || { export RUSTC_BOOTSTRAP=1; export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="$CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS -Zthreads=$THREADS"; }
           T=x86_64-pc-windows-msvc
           git checkout -q "$A"; cd rust; rustup target add $T 2>&1 | tail -1
           b() {
