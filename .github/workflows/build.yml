@@ -574,15 +574,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # the newest Mac app goes along: its own version is built for an hour or two yet
+          mac="The Mac version follows (Ambo-macOS.dmg)"; lists=(latest.json)
+          for _ in 1 2 3; do
+            curl -sSfL --retry 3 -o out/latest-mac.json "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest-mac.json" && break
+            rm -f out/latest-mac.json; sleep 2
+          done
+          if jq -e '.platforms["darwin-aarch64"].url' out/latest-mac.json > /dev/null 2>&1; then
+            v=$(jq -r .version out/latest-mac.json)
+            mac="**Mac** (Apple silicon and Intel): [Ambo $v](https://github.com/$GITHUB_REPOSITORY/releases/download/v$v/Ambo-macOS.dmg), this version follows"; lists+=(latest-mac.json)
+          else rm -f out/latest-mac.json; fi
           FOLIO_VERSION=$VERSION node source/apps/desktop/scripts/release.mjs manifest out
           cd out
           # the downloads are the Ambo names plus Folio copies for old links
           cp "Ambo_${VERSION}_x64-setup.exe" Ambo-Windows-setup.exe
           cp "Ambo_${VERSION}_x64-setup.exe" Folio-Windows-setup.exe
           printf '%s\n' "Ambo $VERSION. An installed Ambo (or Folio) updates itself. For a first install:" "" \
-            "- **Windows**: Ambo-Windows-setup.exe" "- The Mac version follows (Ambo-macOS.dmg)" "" "(Folio-Windows-setup.exe is the same file, for old links.)" "" "<!-- source ${{ needs.plan.outputs.key }} -->" > notes.md
+            "- **Windows**: Ambo-Windows-setup.exe" "- $mac" "" "(Folio-Windows-setup.exe is the same file, for old links.)" "" "<!-- source ${{ needs.plan.outputs.key }} -->" > notes.md
           # refuses a version that is there already
-          gh release create "v$VERSION" "Ambo_${VERSION}_x64-setup.exe" latest.json Ambo-Windows-setup.exe Folio-Windows-setup.exe \
+          gh release create "v$VERSION" "Ambo_${VERSION}_x64-setup.exe" "${lists[@]}" Ambo-Windows-setup.exe Folio-Windows-setup.exe \
             --repo "$GITHUB_REPOSITORY" --title "Ambo $VERSION" --notes-file notes.md
 
       - name: Ask for the Mac version

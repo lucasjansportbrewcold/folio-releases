@@ -221,6 +221,7 @@ jobs:
           sparse-checkout: |
             apps/desktop/scripts/release.mjs
             apps/desktop/src-tauri/tauri.conf.json
+            apps/desktop/src-tauri/tauri.macos.conf.json
           sparse-checkout-cone-mode: false
           path: source
 
@@ -248,3 +249,28 @@ jobs:
           # what build.yml knows this version's source by
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$FOLIO_VERSION" --jq .body | grep '^<!-- source ' >> notes.md || true
           gh release edit "v$FOLIO_VERSION" --notes-file notes.md --repo "$GITHUB_REPOSITORY"
+
+      # A Mac looks in the newest release, and that is mostly a later one by now, with Windows only
+      # (scripts/release.mjs, mac-list). One that came out in the meantime was made with the list from
+      # before, so this looks again until there is no other
+      - name: Tell every Mac about it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # an app from before latest-mac.json may not stand in the list of a later version
+          grep -q '/latest-mac\.json"' source/apps/desktop/src-tauri/tauri.macos.conf.json || { echo "This app does not read latest-mac.json yet"; exit 0; }
+          node source/apps/desktop/scripts/release.mjs mac-list out
+          gh release upload "v$FOLIO_VERSION" out/latest-mac.json --clobber --repo "$GITHUB_REPOSITORY"
+          told="v$FOLIO_VERSION"
+          for _ in 1 2 3 4 5; do
+            newest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+            if [ "$newest" != "$told" ]; then
+              rm -rf newest; mkdir newest; cp out/latest-mac.json newest/
+              gh release download "$newest" --pattern latest.json --dir newest --repo "$GITHUB_REPOSITORY"
+              node source/apps/desktop/scripts/release.mjs add-mac-list newest
+              gh release upload "$newest" newest/latest-mac.json newest/latest.json --clobber --repo "$GITHUB_REPOSITORY"
+              told=$newest
+            fi
+            sleep 60
+            [ "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" != "$told" ] || break
+          done
