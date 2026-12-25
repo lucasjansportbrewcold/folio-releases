@@ -1,0 +1,143 @@
+# A WORKFLOW OF THE PUBLIC REPOSITORY folio-releases (.github/workflows/mac-app.yml).
+# The source of truth is apps/desktop/release/mac-app.yml in the private repository agentic-office;
+# copy a change by hand, like build.yml.
+#
+# The part of the Mac app only a Mac can do, some five minutes: link what Linux machines compiled (mac.yml,
+# which asks for this and publishes the result), make the app, start it, and sign the update.
+# Never on an Intel Mac, though one is free sooner: there it all takes several times as long.
+name: Put the Mac app of Ambo together
+run-name: Ambo ${{ inputs.version }} on a Mac
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit of agentic-office (the full 40 characters)
+        required: true
+      version:
+        description: Version (like 0.1.57)
+        required: true
+      parts:
+        description: The run of mac.yml whose Linux machines compiled it
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_REPO: lucasjansportbrewcold/agentic-office
+  FOLIO_SHA: ${{ inputs.sha }}
+  FOLIO_VERSION: ${{ inputs.version }}
+  PUBLISH: 'true'
+  AMBO_TAURI_CLI: 2.13.1
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.FOLIO_SHA }}
+          token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install the components
+        run: npm ci --no-audit --no-fund
+
+      - name: Build the web app
+        run: npm run build
+
+      # the Node of both kinds of Mac in one file, the same version as the one building here
+      - name: Add Node itself (Apple silicon and Intel)
+        run: |
+          v="$(node --version)"
+          work="$(mktemp -d)"
+          for arch in arm64 x64; do
+            curl -fsSL "https://nodejs.org/dist/$v/node-$v-darwin-$arch.tar.gz" | tar -xz -C "$work"
+          done
+          mkdir -p apps/desktop/dist/node
+          lipo -create "$work/node-$v-darwin-arm64/bin/node" "$work/node-$v-darwin-x64/bin/node" -output apps/desktop/dist/node/node
+          cp "$work/node-$v-darwin-arm64/LICENSE" apps/desktop/dist/node/LICENSE
+          # one signature for the joined file (ad hoc, like the app around it)
+          codesign --force --sign - apps/desktop/dist/node/node
+          lipo apps/desktop/dist/node/node -verify_arch arm64 x86_64
+          apps/desktop/dist/node/node --version
+
+      - name: What the Linux machines compiled
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+          PARTS: ${{ inputs.parts }}
+        run: |
+          run="repos/$GITHUB_REPOSITORY/actions/runs/$PARTS"
+          for kind in aarch64 x86_64; do
+            for product in server print app; do
+              part="$product-$kind"
+              id=$(gh api "$run/artifacts?name=mac-part-$part" --jq '.artifacts[0].id // ""')
+              [ -n "$id" ] || { echo "::error::$part was not compiled in run $PARTS"; exit 1; }
+              gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/part.zip"
+              unzip -q -o "$RUNNER_TEMP/part.zip" -d "$RUNNER_TEMP/sealed"
+              mkdir -p "$RUNNER_TEMP/link/$kind"
+              (cd "$RUNNER_TEMP/link/$kind" && "$GITHUB_WORKSPACE/apps/desktop/release/windows/sealed.sh" open "$RUNNER_TEMP/sealed/$part")
+              echo "$part is here"
+            done
+          done
+
+      - name: Put the programs together
+        run: |
+          export MACOSX_DEPLOYMENT_TARGET=11.0
+          for kind in aarch64 x86_64; do python3 apps/desktop/release/mac/link.py --link "$RUNNER_TEMP/link/$kind" "$RUNNER_TEMP/native/$kind"; done
+          release=apps/desktop/src-tauri/target/universal-apple-darwin/release
+          mkdir -p "$release"
+          lipo -create "$RUNNER_TEMP"/native/{aarch64,x86_64}/folio-desktop -output "$release/Ambo"
+          strip "$release/Ambo"
+          ls -l "$RUNNER_TEMP"/native/* "$release"
+          # it finds every library of this Mac: without a task it stops with an error, and is not stopped by the system
+          code=0; "$RUNNER_TEMP/native/aarch64/ambo-print" < /dev/null || code=$?
+          [ "$code" -lt 128 ] || { echo "::error::ambo-print does not start ($code)"; exit 1; }
+
+      - name: Bundle the server
+        run: node apps/desktop/scripts/bundle-server.mjs --native "$RUNNER_TEMP/native"
+
+      - name: Check that the bundled server runs with it
+        run: node apps/desktop/scripts/smoke.mjs apps/desktop/dist/node/node
+
+      - name: Set the version
+        run: node apps/desktop/scripts/release.mjs config
+
+      - name: Make the app
+        working-directory: apps/desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: npx --yes "@tauri-apps/cli@$AMBO_TAURI_CLI" bundle --target universal-apple-darwin --config dist/tauri.release.conf.json
+
+      - name: Start the app, look at it, close it
+        run: bash apps/desktop/scripts/smoke-app-macos.sh apps/desktop/dist/app-window-macos.png
+
+      - name: Name the update after its version
+        run: node apps/desktop/scripts/release.mjs collect-macos
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: app-window-macos
+          path: apps/desktop/dist/app-window-macos.png
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ambo-macos
+          path: apps/desktop/dist/macos/
+          if-no-files-found: error
+          retention-days: 3
