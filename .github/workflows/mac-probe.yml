@@ -1,0 +1,9 @@
+name: Which Mac comes first
+on: {push: {branches: [claude/mac-wacht]}}
+permissions: {contents: read}
+jobs:
+  probe:
+    strategy: {fail-fast: false, matrix: {image: [macos-14, macos-15, macos-26, macos-latest]}}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 5
+    steps: [{run: "sw_vers; xcodebuild -version | head -1; sysctl -n hw.ncpu"}]
