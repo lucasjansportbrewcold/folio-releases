@@ -6,8 +6,9 @@
 # Windows already, and adds it to that release and its latest.json. build.yml asks for it when it has
 # published a version. A run of its own, because GitHub often has no Mac free for a quarter of an hour
 # or more (all of 24 December 2026), and a new Windows version waited for that. Then it asks for itself
-# again, up to 24 times, every other time for an Intel Mac: those are less in demand. One at a time, and only the newest waiting one
-# is kept. The rules on what may be public are in build.yml.
+# again, up to 24 times. Never for an Intel Mac, though one is free sooner: the server's Rust alone was not
+# done there in 2 hours 58 minutes (0.1.761, 25 December 2026), and every later version waited behind it.
+# One at a time, and only the newest waiting one is kept. The rules on what may be public are in build.yml.
 name: Build the Mac app of Ambo
 run-name: Ambo ${{ github.event.client_payload.version || inputs.version }} for Mac
 
@@ -49,7 +50,7 @@ jobs:
 
   macos:
     needs: check
-    runs-on: ${{ github.event.client_payload.intel && 'macos-15-intel' || 'macos-latest' }}
+    runs-on: macos-latest
     # From nothing the Rust programs take 45 minutes for each kind of Mac, one after the other (24 December
     # 2026), and the app itself 7
     timeout-minutes: 180
@@ -201,7 +202,7 @@ jobs:
           if [ "$latest" != "$FOLIO_VERSION" ]; then echo "$latest is out: that one brings the Mac version"; exit 0; fi
           if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then echo "::error::No Mac free in $ATTEMPT attempts"; exit 1; fi
           jq -n --arg sha "$FOLIO_SHA" --arg version "$FOLIO_VERSION" --argjson attempt $((ATTEMPT + 1)) \
-            '{event_type: "folio-mac", client_payload: {sha: $sha, version: $version, attempt: $attempt, intel: ($attempt % 2 == 0)}}' \
+            '{event_type: "folio-mac", client_payload: {sha: $sha, version: $version, attempt: $attempt}}' \
             | gh api "$api/dispatches" --input -
           echo "GitHub had no Mac free: attempt $((ATTEMPT + 1)) of $MAX_ATTEMPTS is asked for"
 
