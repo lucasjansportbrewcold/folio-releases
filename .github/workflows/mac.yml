@@ -3,14 +3,14 @@
 # copy a change by hand, like build.yml.
 #
 # Builds the Mac app (one universal app, Apple silicon and Intel) of a version that is out for
-# Windows already, and adds it to that release and its latest.json. build.yml asks for it when it has
-# published a version. A run of its own, because GitHub often has no Mac free for a quarter of an hour
-# or more (all of 24 December 2026), and a new Windows version waited for that. Then it asks for itself
-# again, up to 24 times. Never for an Intel Mac, though one is free sooner: the server's Rust alone was not
-# done there in 2 hours 58 minutes (0.1.761, 25 December 2026), and every later version waited behind it.
-# One at a time, and only the newest waiting one is kept. The rules on what may be public are in build.yml.
+# Windows already, and adds it to that release and its latest.json. A run of its own: Windows does not wait for it.
+# build.yml asks for it twice (client_payload.mode):
+#   prepare  a bundle was built and tested for Windows and may be merged: compile it for a Mac too
+#   publish  that version is out: put the app together on a Mac (mac-app.yml), test it, and add it
+# Publishing is one at a time, and only the newest waiting one is kept. The rules on what may be public are in build.yml.
 name: Build the Mac app of Ambo
-run-name: Ambo ${{ github.event.client_payload.version || inputs.version }} for Mac
+# publish looks for the prepare run of the same key by this name
+run-name: Ambo ${{ github.event.client_payload.version || inputs.version }} for Mac${{ github.event.client_payload.mode == 'prepare' && format(', prepare {0}', github.event.client_payload.key) || '' }}
 
 on:
   repository_dispatch:
@@ -23,40 +23,74 @@ on:
       version:
         description: Version that is out for Windows (like 0.1.57)
         required: true
+      test_only:
+        description: Only make and test the app; publish nothing (a branch can be tried this way)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: folio-mac
-  cancel-in-progress: false
+  # a newer push to the same bundle stops the older one's
+  group: folio-mac${{ inputs.test_only && '-test' || '' }}${{ github.event.client_payload.mode == 'prepare' && format('-{0}', github.event.client_payload.bundle || github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event.client_payload.mode == 'prepare' }}
 
 env:
   SOURCE_REPO: lucasjansportbrewcold/agentic-office
   FOLIO_SHA: ${{ github.event.client_payload.sha || inputs.sha }}
   FOLIO_VERSION: ${{ github.event.client_payload.version || inputs.version }}
-  PUBLISH: 'true'
   AMBO_TAURI_CLI: 2.13.1
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 40
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      parts: ${{ steps.prepared.outputs.parts }}
     steps:
       - name: Check what is asked for
         run: |
           [[ "$FOLIO_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::not a commit: $FOLIO_SHA"; exit 1; }
           [[ "$FOLIO_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version: $FOLIO_VERSION"; exit 1; }
 
-  macos:
+      # the same version too: it stands in the app
+      - name: Was this source compiled already?
+        id: prepared
+        if: ${{ github.event.client_payload.mode != 'prepare' && github.event.client_payload.key }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: Ambo ${{ github.event.client_payload.version }} for Mac, prepare ${{ github.event.client_payload.key }}
+        run: |
+          for _ in $(seq 180); do
+            found=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/mac.yml/runs?event=repository_dispatch&per_page=60" \
+              | jq -r --arg name "$NAME" --arg repo "$GITHUB_REPOSITORY" '[.workflow_runs[] | select(.head_repository.full_name == $repo and .display_title == $name) | select(.status != "completed" or .conclusion == "success")][0] | select(. != null) | "\(.id) \(.status)"')
+            [ -n "$found" ] || { echo "Not compiled yet: done now"; exit 0; }
+            read -r run status <<< "$found"
+            if [ "$status" = completed ]; then echo "Compiled in run $run"; echo "parts=$run" >> "$GITHUB_OUTPUT"; exit 0; fi
+            echo "Run $run is still compiling it"; sleep 10
+          done
+
+  # Everything there is to compile, on Linux machines: each program for each kind of Mac on one of its own.
+  # A Mac puts it together (release/mac/). On that one Mac alone it took an hour (25 December 2026)
+  rust:
     needs: check
-    runs-on: macos-latest
-    # From nothing the Rust programs take 45 minutes for each kind of Mac, one after the other (24 December
-    # 2026), and the app itself 7
-    timeout-minutes: 180
+    if: ${{ !needs.check.outputs.parts }}
+    name: rust (${{ matrix.product }}-${{ matrix.kind }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        product: [server, print, app]
+        kind: [aarch64, x86_64]
     permissions:
       actions: read
       contents: read
+    env:
+      PART: ${{ matrix.product }}-${{ matrix.kind }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,152 +99,103 @@ jobs:
           token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
       # a run of this repository only; what is not Ambo's is refused by sealed.sh, and then all is built.
       # Kept as an artifact and sealed, like the Windows programs (build.yml, which drops the older ones)
       - name: What an earlier build compiled
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          NAME: sealed-macos-${{ runner.arch }}
-          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
         run: |
-          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$NAME&per_page=20" \
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=sealed-mac-$PART&per_page=20" \
             --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.created_at) | last | .id // ""')
           [ -n "$id" ] || { echo "Nothing kept: everything is built"; exit 0; }
-          mkdir -p "$RUNNER_TEMP/restored"
+          mkdir -p "$RUNNER_TEMP/cache/restored"
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/kept.zip"
-          unzip -q "$RUNNER_TEMP/kept.zip" -d "$RUNNER_TEMP/restored"
+          unzip -q "$RUNNER_TEMP/kept.zip" -d "$RUNNER_TEMP/cache/restored"
           rm "$RUNNER_TEMP/kept.zip"
-          apps/desktop/release/mac/kept.sh open "$RUNNER_TEMP/restored"
-          df -h .
-
-      - name: Install the components
-        run: npm ci --no-audit --no-fund
-
-      - name: Build the web app
-        run: npm run build
-
-      - name: Bundle the server
-        run: node apps/desktop/scripts/bundle-server.mjs
-
-      # the Node of both kinds of Mac in one file, the same version as the one building here
-      - name: Add Node itself (Apple silicon and Intel)
-        run: |
-          v="$(node --version)"
-          work="$(mktemp -d)"
-          for arch in arm64 x64; do
-            curl -fsSL "https://nodejs.org/dist/$v/node-$v-darwin-$arch.tar.gz" | tar -xz -C "$work"
-          done
-          mkdir -p apps/desktop/dist/node
-          lipo -create "$work/node-$v-darwin-arm64/bin/node" "$work/node-$v-darwin-x64/bin/node" -output apps/desktop/dist/node/node
-          cp "$work/node-$v-darwin-arm64/LICENSE" apps/desktop/dist/node/LICENSE
-          # one signature for the joined file (ad hoc, like the app around it)
-          codesign --force --sign - apps/desktop/dist/node/node
-          lipo apps/desktop/dist/node/node -verify_arch arm64 x86_64
-          apps/desktop/dist/node/node --version
-
-      - name: Check that the bundled server runs with it
-        run: node apps/desktop/scripts/smoke.mjs apps/desktop/dist/node/node
-
-      - name: Add the Rust targets of both kinds of Mac
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Set the version
-        run: node apps/desktop/scripts/release.mjs config
-
-      - name: Build the app
-        working-directory: apps/desktop
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
-        run: npx --yes "@tauri-apps/cli@$AMBO_TAURI_CLI" build --target universal-apple-darwin --config dist/tauri.release.conf.json
-
-      # before the app is tried: a next build has use for it, also when this one stops there
-      - name: Set apart what was compiled
-        id: kept
-        continue-on-error: true
-        env:
-          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
         run: |
-          df -h .
-          apps/desktop/release/mac/kept.sh seal "$RUNNER_TEMP/cache/new"
+          mkdir -p apps/desktop/dist/{server,node}   # put in on the Mac; tauri only asks that the folders are there
+          PUBLISH=false node apps/desktop/scripts/release.mjs config
 
-      - name: Keep it for the next build
-        if: steps.kept.outcome == 'success'
-        continue-on-error: true
+      - name: Compile
+        env:
+          AMBO_CACHE: ${{ runner.temp }}/cache
+          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+        run: apps/desktop/release/mac/rust.sh ${{ matrix.product }} ${{ matrix.kind }} out
+
+      # sealed: Ambo's own compiled crates stand in it, and an artifact here is public
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-part-${{ env.PART }}
+          path: out
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+      - name: Keep what was compiled for the next build
         uses: actions/upload-artifact@v4
         with:
-          name: sealed-macos-${{ runner.arch }}
+          name: sealed-mac-${{ env.PART }}
           path: ${{ runner.temp }}/cache/new
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
 
-      - name: Start the app, look at it, close it
-        run: bash apps/desktop/scripts/smoke-app-macos.sh apps/desktop/dist/app-window-macos.png
-
-      - name: Name the update after its version
-        run: node apps/desktop/scripts/release.mjs collect-macos
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: app-window-macos
-          path: apps/desktop/dist/app-window-macos.png
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ambo-macos
-          path: apps/desktop/dist/macos/
-          if-no-files-found: error
-          retention-days: 3
-
-  # Not a workflow of its own that waits for this one to end: GitHub does not tell another workflow about a
-  # run that a workflow asked for, and build.yml asks for this one. Only when no Mac came: a Mac build that
-  # started and failed, a time-out and a run somebody cancelled stay as they are
-  again:
-    needs: macos
-    # GitHub calls a job that got no Mac cancelled, but its result here is another one: this job was
-    # skipped for it (24 December 2026). The step below reads why there was no app
-    if: ${{ always() && needs.macos.result != 'success' && github.event_name == 'repository_dispatch' }}
+  # GitHub has few Macs. A job that waits for one is looked at again only after 2, 5 and 10 minutes, and is given
+  # up after 15; a new one gets the Mac that is free at that moment (25 December 2026: a job waited from
+  # 19:24 on, and one asked for at 19:26 had a Mac in 3 seconds). So the Mac's work is a run of its own that
+  # is asked for anew every minute
+  macos:
+    needs: [check, rust]
+    if: ${{ !cancelled() && github.event.client_payload.mode != 'prepare' && (needs.check.outputs.parts || needs.rust.result == 'success') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 240
     permissions:
-      contents: write   # start this workflow again
-      actions: read
-      checks: read      # GitHub's message on the job
+      actions: write   # start and stop the runs of mac-app.yml
+      contents: read
+    outputs:
+      run: ${{ steps.mac.outputs.run }}
     steps:
-      - name: Ask again when GitHub had no Mac free
-        shell: bash
+      - name: Put the app together on a Mac
+        id: mac
         env:
           GH_TOKEN: ${{ github.token }}
-          ATTEMPT: ${{ github.event.client_payload.attempt || 1 }}
-          MAX_ATTEMPTS: '24'
+          PARTS: ${{ needs.check.outputs.parts || github.run_id }}
+          TEST_ONLY: ${{ inputs.test_only }}
+          MINUTES: '180'
         run: |
-          api="repos/$GITHUB_REPOSITORY"
-          job=$(gh api "$api/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.name == "macos") | .id')
-          if ! gh api "$api/check-runs/$job/annotations" --jq '.[].message' | grep -q 'job was not acquired by Runner'; then
-            echo "The Mac job was cancelled for another reason: not asked for again"; exit 0
-          fi
-          latest=$(gh api "$api/releases/latest" --jq '.tag_name | ltrimstr("v")')
-          if [ "$latest" != "$FOLIO_VERSION" ]; then echo "$latest is out: that one brings the Mac version"; exit 0; fi
-          if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then echo "::error::No Mac free in $ATTEMPT attempts"; exit 1; fi
-          jq -n --arg sha "$FOLIO_SHA" --arg version "$FOLIO_VERSION" --argjson attempt $((ATTEMPT + 1)) \
-            '{event_type: "folio-mac", client_payload: {sha: $sha, version: $version, attempt: $attempt}}' \
-            | gh api "$api/dispatches" --input -
-          echo "GitHub had no Mac free: attempt $((ATTEMPT + 1)) of $MAX_ATTEMPTS is asked for"
+          api="repos/$GITHUB_REPOSITORY/actions"
+          # its status, how it ended, and whether the Mac's job has a Mac
+          look() { gh api "$api/runs/$run/jobs" --jq '.jobs[0] | "\(.status) \(.conclusion)"' || echo unknown; }
+          while [ "$SECONDS" -lt $((MINUTES * 60)) ]; do
+            run=$(gh api -X POST "$api/workflows/mac-app.yml/dispatches" -f ref="$GITHUB_REF_NAME" -F return_run_details=true \
+              -f "inputs[sha]=$FOLIO_SHA" -f "inputs[version]=$FOLIO_VERSION" -f "inputs[parts]=$PARTS" --jq .workflow_run_id) || { sleep 30; continue; }
+            for _ in $(seq 6); do sleep 10; state=$(look); [[ "$state" = queued* || "$state" = unknown || "$state" = null* ]] || break; done
+            if [[ "$state" = in_progress* || "$state" = completed* ]]; then
+              echo "A Mac has it: https://github.com/$GITHUB_REPOSITORY/actions/runs/$run"
+              until [[ "$state" = completed* ]]; do sleep 10; state=$(look); done
+              [ "$state" = "completed success" ] || { echo "::error::The Mac app was not made ($state)"; exit 1; }
+              echo "run=$run" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            gh api -X POST "$api/runs/$run/cancel" --silent || true
+            # a Mac can have taken it just then: it stops all the same, and the next one starts from the beginning
+            echo "No Mac free, asked again"
+            if [ "$TEST_ONLY" != true ] && [ "$SECONDS" -gt 1200 ]; then
+              latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name | ltrimstr("v")' || echo "$FOLIO_VERSION")
+              [ "$latest" = "$FOLIO_VERSION" ] || { echo "$latest is out: that one brings the Mac version"; exit 0; }
+            fi
+          done
+          echo "::error::No Mac free in $MINUTES minutes"; exit 1
 
   publish:
     needs: macos
+    if: ${{ !cancelled() && needs.macos.outputs.run && !inputs.test_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@v4
@@ -230,6 +215,8 @@ jobs:
         with:
           name: ambo-macos
           path: out
+          run-id: ${{ needs.macos.outputs.run }}
+          github-token: ${{ github.token }}
 
       # latest.json last, so no Mac is sent to a file that is not there yet
       - name: Add it to the release

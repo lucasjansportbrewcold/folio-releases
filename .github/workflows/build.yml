@@ -307,7 +307,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for product in native print server core tools shell macos-ARM64 macos-X64; do
+          for product in native print server core tools shell mac-{server,print,app}-{aarch64,x86_64}; do
             gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=sealed-$product&per_page=100" \
               --jq '[.artifacts[] | select(.expired | not)] | sort_by(.created_at) | reverse | .[2:][] | .id' \
               | while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" && echo "dropped an older sealed-$product"; done
@@ -509,6 +509,25 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # A bundle that is right for Windows is compiled for a Mac before it is merged as well. Only now, so
+  # those machines are not taken from the Windows version or the tests
+  mac-ahead:
+    needs: [plan, test]
+    if: ${{ github.event.client_payload.mode == 'prepare' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write   # start mac.yml
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ needs.plan.outputs.key }}
+          BUNDLE: ${{ github.event.client_payload.bundle }}
+        run: |
+          jq -n --arg sha "$FOLIO_SHA" --arg version "$FOLIO_VERSION" --arg key "$KEY" --arg bundle "$BUNDLE" \
+            '{event_type: "folio-mac", client_payload: {mode: "prepare", sha: $sha, version: $version, key: $key, bundle: $bundle}}' \
+            | gh api "repos/$GITHUB_REPOSITORY/dispatches" --input -
+
   publish:
     needs: [plan, installer, test]
     if: ${{ !cancelled() && (github.event.client_payload.mode || (inputs.test_only && 'test') || 'publish') == 'publish' && needs.plan.result == 'success' && needs.plan.outputs.out == '' && (needs.plan.outputs.ready != '' || needs.test.result == 'success') }}
@@ -600,7 +619,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          jq -n --arg sha "$FOLIO_SHA" --arg version "$VERSION" '{event_type: "folio-mac", client_payload: {sha: $sha, version: $version}}' \
+          jq -n --arg sha "$FOLIO_SHA" --arg version "$VERSION" --arg key "${{ needs.plan.outputs.key }}" '{event_type: "folio-mac", client_payload: {mode: "publish", sha: $sha, version: $version, key: $key}}' \
             | gh api "repos/$GITHUB_REPOSITORY/dispatches" --input -
 
       - name: Which versions get their differences to it
