@@ -1,0 +1,68 @@
+# A trial, on this branch only: is Ambo's native window for Windows compiled sooner on GitHub's Arm
+# machines? Prints seconds only. Publishes nothing.
+name: Arm trial
+on:
+  push:
+    branches: [claude/arm-proef]
+permissions:
+  contents: read
+  actions: read
+env:
+  SOURCE_REPO: lucasjansportbrewcold/agentic-office
+  FOLIO_SHA: 79f84351
+jobs:
+  trial:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: main
+          token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+          persist-credentials: false
+      - name: Tools
+        run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)|Thread'; free -g | head -2; df -h / | tail -1
+          time { ls /usr/lib/llvm-*/bin/{lld-link,llvm-rc} > /dev/null 2>&1 || { sudo apt-get update -qq; sudo apt-get install -y -qq clang-18 lld-18 llvm-18 > /dev/null; }; }
+      - name: Kept
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=sealed-native&per_page=20" --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.created_at) | last | .id')
+          mkdir -p "$RUNNER_TEMP/cache/restored"
+          s=$SECONDS
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/kept.zip"; echo "one stream: $((SECONDS - s)) s"
+          s=$SECONDS
+          url=$(curl -sS -o /dev/null -w '%{redirect_url}' -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip")
+          size=$(stat -c %s "$RUNNER_TEMP/kept.zip"); n=8; each=$((size / n + 1))
+          for i in $(seq 0 $((n - 1))); do curl -sS --fail -r "$((i * each))-$(((i + 1) * each - 1))" -o "$RUNNER_TEMP/p.$i" "$url" & done; wait
+          cat "$RUNNER_TEMP"/p.? | cmp - "$RUNNER_TEMP/kept.zip" && echo "eight streams: $((SECONDS - s)) s"
+          rm "$RUNNER_TEMP"/p.?
+          unzip -q "$RUNNER_TEMP/kept.zip" -d "$RUNNER_TEMP/cache/restored"; rm "$RUNNER_TEMP/kept.zip"
+          export AMBO_SDK=$HOME/ambo-sdk; mkdir -p $AMBO_SDK
+          (cd $AMBO_SDK && "$GITHUB_WORKSPACE/apps/desktop/release/windows/sealed.sh" open "$RUNNER_TEMP/cache/restored/sdk")
+          if [ "$(uname -m)" = x86_64 ]; then
+            cd rust; s=$SECONDS; ../apps/desktop/release/windows/sealed.sh open "$RUNNER_TEMP/cache/restored/native"; echo "opened: $((SECONDS - s)) s"
+            ../apps/desktop/release/unchanged.sh target/ambo-sources
+          fi
+      - name: Build
+        run: |
+          export AMBO_SDK=$HOME/ambo-sdk
+          . apps/desktop/release/windows/env.sh
+          cd rust; rustup target add $AMBO_TARGET 2>/dev/null
+          b() { local s=$SECONDS; cargo build --locked --target $AMBO_TARGET --release -p folio-desktop > ../build.log 2>&1 || { echo "failed: $(grep -m3 -E '^error' ../build.log | cut -c1-150)"; exit 1; }; echo "$1: $((SECONDS - s)) s ($(grep -c Compiling ../build.log) crates)"; }
+          b "what was not kept"
+          sleep 1; touch crates/folio-ui/src/lib.rs; b "window again"
+          touch crates/folio-ui/src/lib.rs; b "window again, second time"
+          touch crates/folio-desktop/src/main.rs; b "only the program"
+          touch crates/folio-doc/src/lib.rs crates/folio-sheet/src/lib.rs; b "documents, sheets and window"
+          sha256sum target/$AMBO_TARGET/release/folio.exe; ls -l target/$AMBO_TARGET/release/folio.exe
+          s=$SECONDS; ../apps/desktop/release/windows/pack.py /tmp/packed target/$AMBO_TARGET/release/folio.exe; echo "pack: $((SECONDS - s)) s"
+          du -sm target/$AMBO_TARGET/release/deps target/release/deps target/release/build | cat
