@@ -1,0 +1,226 @@
+# THE TEST ROUND, in the public repository folio-releases (.github/workflows/round.yml).
+# The source of truth is scripts/cloud/round/round.yml in the private repository agentic-office; a
+# change there is copied to folio-releases by hand.
+#
+# Every test of one commit of agentic-office, on many machines at once: types and lint, the unit tests,
+# the browser tests, `cargo test` of every crate, and the TypeScript tests on the Rust add-on. It runs
+# here because Actions minutes of public repositories are free. Started by the job of
+# .github/workflows/round.yml in agentic-office, or by `node scripts/cloud/check.mjs round`, which also
+# reads the report. The report says so when this copy is not the same as its source.
+#
+# What may be public here and what may not:
+#  - the source is checked out with FOLIO_SOURCE_TOKEN (read-only, agentic-office only);
+#  - the logs are public, so no program's output goes there: scripts/cloud/round/part.mjs writes it to a
+#    file and prints counts and seconds only;
+#  - what one machine hands to another, and what is cached, is sealed with AES-256
+#    (apps/desktop/release/windows/sealed.sh); the report is encrypted to scripts/cloud/round/recipient.txt
+#    (age, ML-KEM-768 with X25519), whose other half is not on GitHub;
+#  - it starts only from someone who may write to this repository; there is no pull_request trigger.
+name: Round trial
+run-name: Trial of the round
+
+on:
+  push:
+    branches: [claude/ronde-proef]
+
+permissions:
+  contents: read
+  actions: read # what an earlier round built
+
+concurrency:
+  group: round-${{ github.event.client_payload.ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  SOURCE_REPO: lucasjansportbrewcold/agentic-office
+  ROUND_SHA: 96cdb6b73936de9d7919162f57d1645e4a8e9174
+  # the scripts of the round come from main, so a commit cannot change how it is judged
+  ROUND_TOOL: claude/project-thread-3y359l
+  TOOL: .round/tool
+
+jobs:
+  part:
+    name: ${{ matrix.part }}${{ matrix.n && format(' {0}/{1}', matrix.k, matrix.n) || '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: rust-ui }
+          - { part: rust-desktop }
+          - { part: rust-rest }
+    env: &env
+      NAME: ${{ matrix.part }}${{ matrix.n && format('-{0}', matrix.k) || '' }}
+      RUST: ${{ (startsWith(matrix.part, 'rust-') || matrix.part == 'addon') && 'yes' || '' }}
+    steps: &steps
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.ROUND_SHA }}
+          token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - name: The round's own scripts
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.ROUND_TOOL }}
+          token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+          persist-credentials: false
+          path: .round/tool
+          sparse-checkout: |
+            scripts/cloud/round
+            apps/desktop/release/windows
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # public packages only
+      - name: npm's packages
+        if: env.RUST == ''
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: round-npm-${{ hashFiles('package-lock.json') }}
+          restore-keys: round-npm-
+
+      # the tests open Ambo's files in LibreOffice and python-docx, and measure text with these fonts
+      - name: Which tools and fonts
+        id: tools
+        if: matrix.part != 'checks' && matrix.part != 'addon'
+        run: |
+          key=$($TOOL/scripts/cloud/round/tools.sh key ${{ matrix.part }})
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "any=${key%-*}-" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        if: steps.tools.outputs.key
+        with:
+          path: ~/round-debs
+          key: round-debs-${{ steps.tools.outputs.key }}-${{ github.run_id }}
+          restore-keys: |
+            round-debs-${{ steps.tools.outputs.key }}-
+            round-debs-${{ steps.tools.outputs.any }}
+      - name: Tools and fonts
+        id: debs
+        if: steps.tools.outputs.key
+        timeout-minutes: 15
+        run: $TOOL/scripts/cloud/round/tools.sh install ${{ matrix.part }} ~/round-debs
+      # the first machine that had to ask Ubuntu keeps them for the next round
+      - uses: actions/cache/save@v4
+        if: steps.debs.outputs.fetched
+        with:
+          path: ~/round-debs
+          key: round-debs-${{ steps.tools.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Rust's compiler and libraries
+        if: env.RUST
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.rustup/toolchains
+            ~/.rustup/update-hashes
+          key: round-cargo-${{ hashFiles('rust/Cargo.lock', 'rust/rust-toolchain.toml') }}
+          restore-keys: round-cargo-
+
+      # kept as an artifact and not in GitHub's cache: that holds 10 GB for the whole repository, and what
+      # was compiled was gone from it within the hour. Artifacts of a public repository are free
+      - name: What the last round built
+        if: env.RUST
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: $TOOL/scripts/cloud/round/kept.sh round-built-${{ matrix.part }} .round/cache
+      - name: Unpack it
+        if: env.RUST
+        env:
+          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+        run: |
+          $TOOL/scripts/cloud/round/rust-cache.sh open built .round/cache
+          rm -rf .round/cache
+          # linking needs libxkbcommon.so, which only the -dev package has: a link does the same
+          mkdir -p .round/lib && ln -sfn /usr/lib/x86_64-linux-gnu/libxkbcommon.so.0 .round/lib/libxkbcommon.so
+
+      - name: How long each test took before
+        uses: actions/cache/restore@v4
+        with:
+          path: .round/history
+          key: round-history-${{ github.run_id }}
+          restore-keys: round-history-
+      - name: Unpack that
+        env:
+          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+        run: $TOOL/apps/desktop/release/windows/sealed.sh open .round/history/sealed || true
+
+      - name: The Rust add-on
+        if: matrix.part == 'browser' || matrix.part == 'addon-tests'
+        uses: actions/download-artifact@v4
+        with:
+          name: round-addon
+          path: .round/addon
+      - name: Unpack that too
+        if: matrix.part == 'browser' || matrix.part == 'addon-tests'
+        env:
+          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+        run: $TOOL/apps/desktop/release/windows/sealed.sh open .round/addon/sealed
+
+      - name: Test
+        run: node $TOOL/scripts/cloud/round/part.mjs ${{ matrix.part }} ${{ matrix.k }} ${{ matrix.n }}
+
+      - name: Seal the add-on
+        if: matrix.part == 'addon'
+        env:
+          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+        run: $TOOL/apps/desktop/release/windows/sealed.sh seal .round/addon/sealed rust/target/release/libfolio_node.so rust/target/release/ambo-mcp
+      - uses: actions/upload-artifact@v4
+        if: matrix.part == 'addon'
+        with:
+          name: round-addon
+          path: .round/addon
+          compression-level: 0
+          retention-days: 1
+
+      - name: Seal what came out
+        if: ${{ !cancelled() }}
+        env:
+          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+        run: |
+          mkdir -p "round-parts/$NAME"
+          cp round-out/result.json round-out/log.txt "round-parts/$NAME/" 2> /dev/null || true
+          # what the compiler spent its time on; cargo names the file after the moment
+          [ ! -d rust/target/cargo-timings ] || cp "$(ls -t rust/target/cargo-timings/*.html | head -1)" "round-parts/$NAME/cargo-timing.html"
+          [ ! -d test-results ] || find test-results \( -name '*.png' -o -name 'error-context.md' \) -exec cp --parents {} "round-parts/$NAME/" \;
+          $TOOL/apps/desktop/release/windows/sealed.sh seal "sealed/$NAME" round-parts
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: round-part-${{ env.NAME }}
+          path: sealed
+          compression-level: 0
+          retention-days: 1
+
+      # also after a red test: what is built is built. Nothing compiled: the cache is right already
+      - name: Is there anything new to keep?
+        id: built
+        if: ${{ !cancelled() && env.RUST }}
+        run: grep -q '^ *Compiling ' round-out/log.txt && echo new=yes >> "$GITHUB_OUTPUT" || echo "Nothing was compiled"
+      - name: Seal what was built
+        if: ${{ !cancelled() && steps.built.outputs.new }}
+        env:
+          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+        run: $TOOL/scripts/cloud/round/rust-cache.sh seal built "$GITHUB_WORKSPACE/.round/cache"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.built.outputs.new }}
+        with:
+          name: round-built-${{ matrix.part }}
+          path: ${{ github.workspace }}/.round/cache
+          if-no-files-found: error
+          include-hidden-files: true
+          overwrite: true
+          compression-level: 0
+          retention-days: 7
+
