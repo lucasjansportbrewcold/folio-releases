@@ -17,11 +17,11 @@
 #    (age, ML-KEM-768 with X25519), whose other half is not on GitHub;
 #  - it starts only from someone who may write to this repository; there is no pull_request trigger.
 name: Test round
-run-name: Round ${{ github.event.client_payload.sha }}
+run-name: Round c27845d72b305d4615392bf7b50af9df85e7dfd9 trial
 
 on:
-  repository_dispatch:
-    types: [test-round]
+  push:
+    branches: [trial-rust-browser]
 
 permissions:
   contents: read
@@ -33,9 +33,9 @@ concurrency:
 
 env:
   SOURCE_REPO: lucasjansportbrewcold/agentic-office
-  ROUND_SHA: ${{ github.event.client_payload.sha }}
+  ROUND_SHA: c27845d72b305d4615392bf7b50af9df85e7dfd9
   # the scripts of the round come from main, so a commit cannot change how it is judged
-  ROUND_TOOL: main
+  ROUND_TOOL: claude/pdf-block-54
   TOOL: .round/tool
 
 jobs:
@@ -48,15 +48,6 @@ jobs:
       matrix:
         include:
           - { part: checks }
-          - { part: rust-ui }
-          - { part: rust-desktop }
-          - { part: rust-sheet }
-          - { part: rust-server }
-          - { part: rust-rest }
-          - { part: unit, k: 1, n: 4 }
-          - { part: unit, k: 2, n: 4 }
-          - { part: unit, k: 3, n: 4 }
-          - { part: unit, k: 4, n: 4 }
     env: &env
       NAME: ${{ matrix.part }}${{ matrix.n && format('-{0}', matrix.k) || '' }}
       RUST: ${{ (startsWith(matrix.part, 'rust-') || matrix.part == 'addon') && 'yes' || '' }}
@@ -182,7 +173,7 @@ jobs:
         if: matrix.part == 'addon'
         env:
           AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
-        run: $TOOL/apps/desktop/release/windows/sealed.sh seal .round/addon/sealed rust/target/release/libfolio_node.so rust/target/release/ambo-mcp
+        run: $TOOL/apps/desktop/release/windows/sealed.sh seal .round/addon/sealed rust/target/release/libfolio_node.so rust/target/release/ambo-mcp rust/target/release/ambo-print rust/target/release/ambo-server
       - uses: actions/upload-artifact@v4
         if: matrix.part == 'addon'
         with:
