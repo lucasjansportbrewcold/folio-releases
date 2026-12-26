@@ -57,7 +57,9 @@ jobs:
         run: npm run build
 
       # the Node of both kinds of Mac in one file, the same version as the one building here
+      # a branch from before 26 December 2026 still ships Node; this can go when none is left
       - name: Add Node itself (Apple silicon and Intel)
+        if: hashFiles('apps/desktop/scripts/bundle.mjs') == ''
         run: |
           v="$(node --version)"
           work="$(mktemp -d)"
@@ -106,10 +108,12 @@ jobs:
           [ "$code" -lt 128 ] || { echo "::error::ambo-print does not start ($code)"; exit 1; }
 
       - name: Bundle the server
-        run: node apps/desktop/scripts/bundle-server.mjs --native "$RUNNER_TEMP/native"
+        run: |
+          if [ -f apps/desktop/scripts/bundle.mjs ]; then node apps/desktop/scripts/bundle.mjs --native "$RUNNER_TEMP/native"; else node apps/desktop/scripts/bundle-server.mjs --native "$RUNNER_TEMP/native"; fi
 
-      - name: Check that the bundled server runs with it
-        run: node apps/desktop/scripts/smoke.mjs apps/desktop/dist/node/node
+      - name: Check that the bundled server runs
+        run: |
+          if [ -f apps/desktop/scripts/bundle.mjs ]; then node apps/desktop/scripts/smoke.mjs; else node apps/desktop/scripts/smoke.mjs apps/desktop/dist/node/node; fi
 
       - name: Set the version
         run: node apps/desktop/scripts/release.mjs config

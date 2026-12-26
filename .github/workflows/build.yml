@@ -15,8 +15,7 @@
 # "The same source" is the key: a SHA-256 over the git hashes of everything a build can read.
 #
 # How it is quick: each Rust program is built on a Linux machine of its own (windows/rust.sh, for
-# Windows, with Microsoft's libraries) on top of what an earlier build compiled; what Node runs is made
-# on Windows, because the compiled code in it works only there; the installer is put together on
+# Windows, with Microsoft's libraries) on top of what an earlier build compiled; the installer is put together on
 # Linux with files packed beforehand (windows/installer.sh); and four Windows machines test it.
 #
 # What may be public here and what may not:
@@ -87,6 +86,7 @@ jobs:
       run: ${{ steps.prepared.outputs.run }}
       out: ${{ steps.prepared.outputs.out }}
       key: ${{ steps.key.outputs.key }}
+      node: ${{ steps.node.outputs.node }}
     steps:
       - name: Check what is asked for
         run: |
@@ -118,6 +118,16 @@ jobs:
           echo "The key of this source: $key"
           [ "$MODE" != prepare ] || [ "$key" = "$ASKED" ] || { echo "::error::asked for as $ASKED"; exit 1; }
           echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      # a branch from before 26 December 2026 still ships Node; its files are made on Windows, as its
+      # compiled code works only there. This, and what asks for `node` below, can go when none is left
+      - name: Does this source still ship Node?
+        id: node
+        env:
+          GH_TOKEN: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+        run: |
+          names=$(gh api "repos/$SOURCE_REPO/contents/apps/desktop/scripts?ref=$FOLIO_SHA" --jq '.[].name')
+          grep -qx bundle.mjs <<< "$names" || echo "node=true" >> "$GITHUB_OUTPUT"
 
       # Only runs of this workflow that agentic-office asked for count: a pull request from a fork can
       # start a run that calls itself the same, but not with this event
@@ -162,7 +172,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       matrix:
-        product: [native, print, server, core, tools]
+        product: ${{ fromJSON(needs.plan.outputs.node && '["native", "print", "server", "core", "tools"]' || '["native", "print", "server", "tools"]') }}
     permissions:
       actions: read
       contents: read
@@ -313,12 +323,11 @@ jobs:
               | while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" && echo "dropped an older sealed-$product"; done
           done
 
-  # What Node runs, with Node itself. On Windows: V8's compiled code (folio-main.cache) made on
-  # another system is refused there, and @napi-rs/canvas is Windows' own
+  # The web app and what else the server reads (scripts/bundle.mjs)
   server:
     needs: plan
     if: needs.plan.outputs.run == '' && needs.plan.outputs.out == ''
-    runs-on: windows-latest
+    runs-on: ${{ needs.plan.outputs.node && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -339,12 +348,19 @@ jobs:
         run: npm run build
 
       - name: Bundle the server
+        if: ${{ !needs.plan.outputs.node }}
+        run: node apps/desktop/scripts/bundle.mjs --no-programs
+
+      - name: Bundle the server that runs on Node
+        if: needs.plan.outputs.node
         run: node apps/desktop/scripts/bundle-server.mjs --no-native
 
       - name: Add the models that read scans
+        if: needs.plan.outputs.node
         run: node scripts/ocr-models.mjs apps/desktop/dist/server/ocr
 
       - name: Add Node itself
+        if: needs.plan.outputs.node
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force apps/desktop/dist/node | Out-Null
@@ -355,9 +371,11 @@ jobs:
 
       # the icon File Explorer shows for Ambo Drive, beside its helper (docs/ambo-drive.md §12)
       - name: Add the icon of Ambo Drive
+        if: needs.plan.outputs.node
         run: cp apps/desktop/src-tauri/icons/icon.ico apps/desktop/dist/node/ambo-drive.ico
 
       - name: Check that the bundled server runs with it
+        if: needs.plan.outputs.node
         run: node apps/desktop/scripts/smoke.mjs apps/desktop/dist/node/node.exe
 
       - uses: actions/upload-artifact@v4
@@ -427,7 +445,7 @@ jobs:
           retention-days: 3
 
   # The installer as a person gets it, on clean Windows machines: Ambo starts, shows its window, saves
-  # and stops; the server and the Rust core work; and an installed Folio comes through the update
+  # and stops; the server works; and an installed Folio comes through the update
   # (scripts/test-folio-to-ambo.ps1, docs/ambo-rename.md §7), once with an AI tool's bridge holding
   # the old data folder. Nothing is published when one of them fails.
   test:
@@ -462,6 +480,11 @@ jobs:
           $setup = (Get-ChildItem setup -Filter '*_x64-setup.exe' | Select-Object -First 1).FullName
           source/apps/desktop/scripts/smoke-app.ps1 -Setup $setup -Screenshot results/app-window.png
           $ambo = Join-Path $env:LOCALAPPDATA 'Ambo'
+          if (-not (Test-Path "$ambo/node/node.exe")) {
+            node source/apps/desktop/scripts/smoke.mjs "$ambo/server"
+            if ($LASTEXITCODE) { throw 'the installed server does not work' }
+            exit 0
+          }
           # Node must be able to load the Rust core: the server would go on without it and say nothing
           & "$ambo/node/node.exe" -e 'const m = { exports: {} }; process.dlopen(m, process.argv[1]); if (!m.exports.buildSheets) throw new Error("no buildSheets")' "$ambo/server/folio_node.dll"
           if ($LASTEXITCODE) { throw 'Node can not load the Rust core' }
