@@ -141,14 +141,7 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=round-built-${{ matrix.part }}&per_page=30" \
-            --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.created_at) | last | .id // ""')
-          [ -n "$id" ] || { echo "Nothing kept: everything is built"; exit 0; }
-          mkdir -p .round/cache
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > .round/kept.zip
-          unzip -q .round/kept.zip -d .round/cache
-          rm .round/kept.zip
+        run: $TOOL/scripts/cloud/round/kept.sh round-built-${{ matrix.part }} .round/cache
       - name: Unpack it
         if: env.RUST
         env:
