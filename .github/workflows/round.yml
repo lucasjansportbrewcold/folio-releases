@@ -163,7 +163,7 @@ jobs:
           AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
         run: $TOOL/apps/desktop/release/windows/sealed.sh open .round/history/sealed || true
 
-      - name: The Rust add-on
+      - name: The Rust server and add-on
         if: matrix.part == 'browser' || matrix.part == 'addon-tests'
         uses: actions/download-artifact@v4
         with:
@@ -178,11 +178,11 @@ jobs:
       - name: Test
         run: node $TOOL/scripts/cloud/round/part.mjs ${{ matrix.part }} ${{ matrix.k }} ${{ matrix.n }}
 
-      - name: Seal the add-on
+      - name: Seal the server and the add-on
         if: matrix.part == 'addon'
         env:
           AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
-        run: $TOOL/apps/desktop/release/windows/sealed.sh seal .round/addon/sealed rust/target/release/libfolio_node.so rust/target/release/ambo-mcp
+        run: $TOOL/apps/desktop/release/windows/sealed.sh seal .round/addon/sealed rust/target/release/libfolio_node.so rust/target/release/ambo-mcp rust/target/release/ambo-print rust/target/release/ambo-server
       - uses: actions/upload-artifact@v4
         if: matrix.part == 'addon'
         with:
