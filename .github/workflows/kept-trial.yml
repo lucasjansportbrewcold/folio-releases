@@ -1,0 +1,41 @@
+# A trial, on this branch only: what the test round keeps of a machine, in megabytes. Publishes nothing.
+name: Kept trial
+on:
+  push:
+    branches: [claude/kept-proef]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  look:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        part: [rust-ui, rust-rest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: lucasjansportbrewcold/agentic-office
+          ref: main
+          token: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: apps/desktop/release
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=round-built-${{ matrix.part }}&per_page=20" --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.created_at) | last | .id')
+          url=$(curl -sS -o /dev/null -w '%{redirect_url}' -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip")
+          s=$SECONDS
+          size=$(curl -sS -r 0-0 -D - -o /dev/null "$url" | tr -d '\r' | sed -n 's/^[Cc]ontent-[Rr]ange: .*\///p')
+          echo "size $size"; n=8; each=$((size / n + 1))
+          for i in $(seq 0 $((n - 1))); do curl -sS --fail --retry 3 -r "$((i * each))-$(((i + 1) * each - 1))" -o p.$i "$url" & done; wait
+          cat p.? > kept.zip; rm p.?; echo "eight streams: $((SECONDS - s)) s"
+          mkdir k; unzip -q kept.zip -d k; rm kept.zip
+          s=$SECONDS; apps/desktop/release/windows/sealed.sh open k/built; echo "opened: $((SECONDS - s)) s"
+          du -m -d 2 target | sort -n | tail -20
+          ls -S target/debug/deps | sed -E 's/-[0-9a-f]{16}//' | sort | uniq -c | sort -rn | head -12
+          ls -lS target/debug/deps | awk '{print int($5 / 1e6), $9}' | head -60
+          ls target/debug/deps | sed -E 's/.*\.//' | sort | uniq -c | sort -rn | awk '$1 > 3' | head
