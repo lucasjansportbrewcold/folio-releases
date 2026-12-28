@@ -105,14 +105,7 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=sealed-mac-$PART&per_page=20" \
-            --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.created_at) | last | .id // ""')
-          [ -n "$id" ] || { echo "Nothing kept: everything is built"; exit 0; }
-          mkdir -p "$RUNNER_TEMP/cache/restored"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/kept.zip"
-          unzip -q "$RUNNER_TEMP/kept.zip" -d "$RUNNER_TEMP/cache/restored"
-          rm "$RUNNER_TEMP/kept.zip"
+        run: scripts/cloud/round/kept.sh "sealed-mac-$PART" "$RUNNER_TEMP/cache/restored"
 
       - name: Set the version
         run: |
