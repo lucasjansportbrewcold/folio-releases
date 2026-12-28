@@ -196,21 +196,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NAME: sealed-${{ matrix.product }}
-        run: |
-          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$NAME&per_page=20" \
-            --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.created_at) | last | .id // ""')
-          [ -n "$id" ] || { echo "Nothing kept: everything is built"; exit 0; }
-          mkdir -p "$RUNNER_TEMP/cache/restored"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/kept.zip"
-          unzip -q "$RUNNER_TEMP/kept.zip" -d "$RUNNER_TEMP/cache/restored"
-          rm "$RUNNER_TEMP/kept.zip"
+        run: apps/desktop/release/windows/kept.sh "$NAME" "$RUNNER_TEMP/cache/restored"
 
       - name: Build ${{ matrix.product }} for Windows
         env:
           AMBO_CACHE: ${{ runner.temp }}/cache
           AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+          AMBO_PACKED: out/packed
         run: |
           apps/desktop/release/windows/rust.sh ${{ matrix.product }} out/parts
+          # packed already, beside the sealing; this only looks
           apps/desktop/release/windows/pack.py out/packed out/parts
 
       - uses: actions/upload-artifact@v4
@@ -262,14 +257,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NAME: sealed-${{ matrix.product }}
-        run: |
-          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$NAME&per_page=20" \
-            --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.created_at) | last | .id // ""')
-          [ -n "$id" ] || { echo "Nothing kept: everything is built"; exit 0; }
-          mkdir -p "$RUNNER_TEMP/cache/restored"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/kept.zip"
-          unzip -q "$RUNNER_TEMP/kept.zip" -d "$RUNNER_TEMP/cache/restored"
-          rm "$RUNNER_TEMP/kept.zip"
+        run: apps/desktop/release/windows/kept.sh "$NAME" "$RUNNER_TEMP/cache/restored"
 
       - name: Set the version
         run: node apps/desktop/scripts/release.mjs config
