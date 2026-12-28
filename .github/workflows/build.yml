@@ -196,7 +196,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NAME: sealed-${{ matrix.product }}
-        run: scripts/cloud/round/kept.sh "$NAME" "$RUNNER_TEMP/cache/restored"
+        run: apps/desktop/release/windows/kept.sh "$NAME" "$RUNNER_TEMP/cache/restored"
 
       - name: Build ${{ matrix.product }} for Windows
         env:
@@ -257,7 +257,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NAME: sealed-${{ matrix.product }}
-        run: scripts/cloud/round/kept.sh "$NAME" "$RUNNER_TEMP/cache/restored"
+        run: apps/desktop/release/windows/kept.sh "$NAME" "$RUNNER_TEMP/cache/restored"
 
       - name: Set the version
         run: node apps/desktop/scripts/release.mjs config

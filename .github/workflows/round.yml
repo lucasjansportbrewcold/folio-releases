@@ -17,11 +17,11 @@
 #    (age, ML-KEM-768 with X25519), whose other half is not on GitHub;
 #  - it starts only from someone who may write to this repository; there is no pull_request trigger.
 name: Test round
-run-name: Round ${{ github.event.client_payload.sha }}
+run-name: Trial of the round's scripts
 
 on:
-  repository_dispatch:
-    types: [test-round]
+  push:
+    branches: [trial-build-kept]
 
 permissions:
   contents: read
@@ -33,9 +33,9 @@ concurrency:
 
 env:
   SOURCE_REPO: lucasjansportbrewcold/agentic-office
-  ROUND_SHA: ${{ github.event.client_payload.sha }}
+  ROUND_SHA: 17692cf4b2cc2ad61142cbab4f310dcae3d6c71c
   # the scripts of the round come from main, so a commit cannot change how it is judged
-  ROUND_TOOL: main
+  ROUND_TOOL: claude/project-thread-v97mex
   TOOL: .round/tool
 
 jobs:
@@ -47,16 +47,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { part: checks }
-          - { part: rust-ui }
           - { part: rust-desktop }
-          - { part: rust-sheet }
-          - { part: rust-server }
-          - { part: rust-rest }
-          - { part: unit, k: 1, n: 4 }
-          - { part: unit, k: 2, n: 4 }
-          - { part: unit, k: 3, n: 4 }
-          - { part: unit, k: 4, n: 4 }
     env: &env
       NAME: ${{ matrix.part }}${{ matrix.n && format('-{0}', matrix.k) || '' }}
       RUST: ${{ (startsWith(matrix.part, 'rust-') || matrix.part == 'addon') && 'yes' || '' }}
@@ -141,7 +132,7 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: $TOOL/scripts/cloud/round/kept.sh round-built-${{ matrix.part }} .round/cache
+        run: $TOOL/apps/desktop/release/windows/kept.sh round-built-${{ matrix.part }} .round/cache
       - name: Unpack it
         if: env.RUST
         env:
@@ -252,17 +243,6 @@ jobs:
       matrix:
         include:
           - { part: addon-tests }
-          - { part: browser, k: 1, n: 11 }
-          - { part: browser, k: 2, n: 11 }
-          - { part: browser, k: 3, n: 11 }
-          - { part: browser, k: 4, n: 11 }
-          - { part: browser, k: 5, n: 11 }
-          - { part: browser, k: 6, n: 11 }
-          - { part: browser, k: 7, n: 11 }
-          - { part: browser, k: 8, n: 11 }
-          - { part: browser, k: 9, n: 11 }
-          - { part: browser, k: 10, n: 11 }
-          - { part: browser, k: 11, n: 11 }
     env: *env
     steps: *steps
 

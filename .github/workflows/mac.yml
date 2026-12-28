@@ -105,7 +105,7 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: scripts/cloud/round/kept.sh "sealed-mac-$PART" "$RUNNER_TEMP/cache/restored"
+        run: apps/desktop/release/windows/kept.sh "sealed-mac-$PART" "$RUNNER_TEMP/cache/restored"
 
       - name: Set the version
         run: |
