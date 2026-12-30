@@ -87,6 +87,7 @@ jobs:
       out: ${{ steps.prepared.outputs.out }}
       key: ${{ steps.key.outputs.key }}
       node: ${{ steps.node.outputs.node }}
+      products: ${{ steps.products.outputs.products }}
     steps:
       - name: Check what is asked for
         run: |
@@ -128,6 +129,20 @@ jobs:
         run: |
           names=$(gh api "repos/$SOURCE_REPO/contents/apps/desktop/scripts?ref=$FOLIO_SHA" --jq '.[].name')
           grep -qx bundle.mjs <<< "$names" || echo "node=true" >> "$GITHUB_OUTPUT"
+
+      # a branch from before 30 December 2026 builds what the server prints with on a machine of its own.
+      # This can go, with `print` in rust and installer, when none is left
+      - name: Which Rust programs, each on a machine of its own
+        id: products
+        env:
+          GH_TOKEN: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+          NODE: ${{ steps.node.outputs.node }}
+        run: |
+          script=$(gh api -H 'Accept: application/vnd.github.raw' "repos/$SOURCE_REPO/contents/apps/desktop/release/windows/rust.sh?ref=$FOLIO_SHA")
+          products='["native", "server", "tools"]'
+          grep -q -- '-p folio-desktop -p folio-print' <<< "$script" || products=$(jq -c '. + ["print"]' <<< "$products")
+          [ -z "$NODE" ] || products=$(jq -c '. + ["core"]' <<< "$products")
+          echo "products=$(jq -c . <<< "$products")" | tee -a "$GITHUB_OUTPUT"
 
       # Only runs of this workflow that agentic-office asked for count: a pull request from a fork can
       # start a run that calls itself the same, but not with this event
@@ -172,7 +187,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       matrix:
-        product: ${{ fromJSON(needs.plan.outputs.node && '["native", "print", "server", "core", "tools"]' || '["native", "print", "server", "tools"]') }}
+        product: ${{ fromJSON(needs.plan.outputs.products) }}
     permissions:
       actions: read
       contents: read
@@ -196,7 +211,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NAME: sealed-${{ matrix.product }}
-        run: apps/desktop/release/windows/kept.sh "$NAME" "$RUNNER_TEMP/cache/restored"
+        run: |
+          # Rust itself takes as long to come: beside it
+          (cd rust && rustup target add x86_64-pc-windows-msvc > "$RUNNER_TEMP/rustup.log" 2>&1) & rust=$!
+          apps/desktop/release/windows/kept.sh "$NAME" "$RUNNER_TEMP/cache/restored" || echo "::warning::what was kept could not be had"
+          wait $rust || cat "$RUNNER_TEMP/rustup.log"
 
       - name: Build ${{ matrix.product }} for Windows
         env:
@@ -205,7 +224,7 @@ jobs:
           AMBO_PACKED: out/packed
         run: |
           apps/desktop/release/windows/rust.sh ${{ matrix.product }} out/parts
-          # packed already, beside the sealing; this only looks
+          # packed already; this only looks
           apps/desktop/release/windows/pack.py out/packed out/parts
 
       - uses: actions/upload-artifact@v4
@@ -216,7 +235,16 @@ jobs:
           compression-level: 0
           retention-days: 3
 
-      - name: Keep what was compiled for the next build
+      # after the upload: the installer waits for the program, not for this
+      - name: Seal what was compiled
+        env:
+          AMBO_CACHE: ${{ runner.temp }}/cache
+          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+        run: |
+          # (a branch from before 30 December 2026 did so while it built)
+          [ -d "$AMBO_CACHE/new" ] || apps/desktop/release/windows/rust.sh keep ${{ matrix.product }}
+
+      - name: Keep it for the next build
         uses: actions/upload-artifact@v4
         with:
           name: sealed-${{ matrix.product }}
@@ -278,7 +306,14 @@ jobs:
           compression-level: 0
           retention-days: 3
 
-      - name: Keep what was compiled for the next build
+      - name: Seal what was compiled
+        env:
+          AMBO_CACHE: ${{ runner.temp }}/cache
+          AMBO_SEAL: ${{ secrets.FOLIO_SOURCE_TOKEN }}
+        run: |
+          [ -d "$AMBO_CACHE/new" ] || apps/desktop/release/windows/rust.sh keep ${{ matrix.product }}
+
+      - name: Keep it for the next build
         uses: actions/upload-artifact@v4
         with:
           name: sealed-${{ matrix.product }}
@@ -377,10 +412,12 @@ jobs:
           retention-days: 3
 
   installer:
-    needs: [plan, rust, shell, server]
-    if: ${{ !cancelled() && needs.shell.result == 'success' && (needs.plan.outputs.run != '' || (needs.rust.result == 'success' && needs.server.result == 'success')) }}
+    # not `rust`: this makes everything else ready while those compile, and takes each program as soon as it is
+    # there (it is one machine more, and `print` was one less). When one does not come out, this stops too
+    needs: [plan, shell, server]
+    if: ${{ !cancelled() && needs.shell.result == 'success' && (needs.plan.outputs.run != '' || needs.server.result == 'success') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 75
     permissions:
       actions: read
       contents: read
@@ -400,13 +437,6 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: ambo-part-{native,print,server,core,tools}
-          path: parts
-          merge-multiple: true
-          run-id: ${{ needs.plan.outputs.run || github.run_id }}
-          github-token: ${{ github.token }}
-      - uses: actions/download-artifact@v4
-        with:
           name: ambo-part-server-node
           path: apps/desktop/dist
           run-id: ${{ needs.plan.outputs.run || github.run_id }}
@@ -416,11 +446,48 @@ jobs:
           name: ambo-part-shell
           path: program
 
+      # 25 seconds of work that needs none of the Rust programs
+      - name: Tools, and what is here already packed
+        run: |
+          # (scons only builds makensis)
+          { [ -x ~/ambo-nsis/bin/makensis ] || command -v scons; } && command -v unzip && command -v 7z || { sudo apt-get update -qq; sudo apt-get install -y -qq scons unzip p7zip-full > /dev/null; }
+          npx --yes "@tauri-apps/cli@$AMBO_TAURI_CLI" --version
+          apps/desktop/release/windows/pack.py packed apps/desktop/dist program
+
+      # an artifact is there as soon as it is uploaded, while its machine still seals what it compiled
+      - name: Wait for the Rust programs
+        if: needs.plan.outputs.run == ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCTS: ${{ needs.plan.outputs.products }}
+        run: |
+          of="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          for ((i = 0; ; i++)); do
+            there=$(gh api "$of/artifacts?per_page=100" --jq '.artifacts[].name') || there=
+            missing=$(jq -r '.[] | "ambo-part-\(.)"' <<< "$PRODUCTS" | grep -vxF -f <(echo "$there") || true)
+            [ -n "$missing" ] || { echo "All there after $SECONDS s"; break; }
+            # (the token has a thousand questions an hour for the whole repository)
+            if ((i % 4 == 0)); then
+              red=$(gh api "$of/jobs?per_page=100" --jq '.jobs[] | select((.name | startswith("rust (")) and .status == "completed" and .conclusion != "success") | .name') || red=
+              [ -z "$red" ] || { echo "::error::did not come out: $red"; exit 1; }
+              echo "Waiting for" $missing
+            fi
+            sleep 6
+          done
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ambo-part-{native,print,server,core,tools}
+          path: parts
+          merge-multiple: true
+          run-id: ${{ needs.plan.outputs.run || github.run_id }}
+          github-token: ${{ github.token }}
+
       - name: Put the installer together
         run: |
-          { command -v scons && command -v unzip && command -v 7z; } || { sudo apt-get update -qq; sudo apt-get install -y -qq scons unzip p7zip-full > /dev/null; }
           cp -r parts/parts/. apps/desktop/dist/
-          mkdir -p packed && mv parts/packed/* packed/
+          mv parts/packed/* packed/
           node apps/desktop/scripts/release.mjs config
           apps/desktop/release/windows/installer.sh program/shell/Ambo.exe packed out
 
