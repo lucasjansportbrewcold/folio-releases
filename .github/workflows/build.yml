@@ -587,10 +587,11 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # A bundle that is right for Windows is compiled for a Mac before it is merged as well. Only now, so
-  # those machines are not taken from the Windows version or the tests
+  # A bundle that compiles for Windows is compiled for a Mac before it is merged as well. Only now: there are
+  # some twenty machines at once, and until here the Windows version and the test round have them all. Beside
+  # the Windows tests, not after them: those are four machines, asked for before these
   mac-ahead:
-    needs: [plan, test]
+    needs: [plan, installer]
     if: ${{ github.event.client_payload.mode == 'prepare' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
