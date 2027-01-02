@@ -5,7 +5,7 @@
 # Builds the Mac app (one universal app, Apple silicon and Intel) of a version that is out for
 # Windows already, and adds it to that release and its latest.json. A run of its own: Windows does not wait for it.
 # build.yml asks for it twice (client_payload.mode):
-#   prepare  a bundle was built and tested for Windows and may be merged: compile it for a Mac too
+#   prepare  a bundle was built for Windows and may be merged: compile it for a Mac too
 #   publish  that version is out: put the app together on a Mac (mac-app.yml), test it, and add it
 # Publishing is one at a time, and only the newest waiting one is kept. The rules on what may be public are in build.yml.
 name: Build the Mac app of Ambo
@@ -45,7 +45,7 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 5
     permissions:
       actions: read
       contents: read
@@ -57,7 +57,8 @@ jobs:
           [[ "$FOLIO_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::not a commit: $FOLIO_SHA"; exit 1; }
           [[ "$FOLIO_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version: $FOLIO_VERSION"; exit 1; }
 
-      # the same version too: it stands in the app
+      # the same version too: it stands in the app. One that is still compiling counts: the Mac is asked for
+      # meanwhile, and takes each part as it comes (mac-app.yml)
       - name: Was this source compiled already?
         id: prepared
         if: ${{ github.event.client_payload.mode != 'prepare' && github.event.client_payload.key }}
@@ -65,14 +66,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NAME: Ambo ${{ github.event.client_payload.version }} for Mac, prepare ${{ github.event.client_payload.key }}
         run: |
-          for _ in $(seq 180); do
-            found=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/mac.yml/runs?event=repository_dispatch&per_page=60" \
-              | jq -r --arg name "$NAME" --arg repo "$GITHUB_REPOSITORY" '[.workflow_runs[] | select(.head_repository.full_name == $repo and .display_title == $name) | select(.status != "completed" or .conclusion == "success")][0] | select(. != null) | "\(.id) \(.status)"')
-            [ -n "$found" ] || { echo "Not compiled yet: done now"; exit 0; }
-            read -r run status <<< "$found"
-            if [ "$status" = completed ]; then echo "Compiled in run $run"; echo "parts=$run" >> "$GITHUB_OUTPUT"; exit 0; fi
-            echo "Run $run is still compiling it"; sleep 10
-          done
+          found=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/mac.yml/runs?event=repository_dispatch&per_page=60" \
+            | jq -r --arg name "$NAME" --arg repo "$GITHUB_REPOSITORY" '[.workflow_runs[] | select(.head_repository.full_name == $repo and .display_title == $name) | select(.status != "completed" or .conclusion == "success")][0] | select(. != null) | "\(.id) \(.status)"')
+          [ -n "$found" ] || { echo "Not compiled yet: done now"; exit 0; }
+          read -r run status <<< "$found"
+          echo "Compiled in run $run ($status)"
+          echo "parts=$run" >> "$GITHUB_OUTPUT"
 
   # Everything there is to compile, on Linux machines: each program for each kind of Mac on one of its own.
   # A Mac puts it together (release/mac/). On that one Mac alone it took an hour (25 December 2026)
@@ -139,10 +138,11 @@ jobs:
   # GitHub has few Macs. A job that waits for one is looked at again only after 2, 5 and 10 minutes, and is given
   # up after 15; a new one gets the Mac that is free at that moment (25 December 2026: a job waited from
   # 19:24 on, and one asked for at 19:26 had a Mac in 3 seconds). So the Mac's work is a run of its own that
-  # is asked for anew every minute
+  # is asked for anew every minute. Not after `rust` but beside it: looking for a Mac and making it ready took
+  # minutes in which nothing had to wait for the other (2 January 2027)
   macos:
-    needs: [check, rust]
-    if: ${{ !cancelled() && github.event.client_payload.mode != 'prepare' && (needs.check.outputs.parts || needs.rust.result == 'success') }}
+    needs: check
+    if: ${{ github.event.client_payload.mode != 'prepare' }}
     runs-on: ubuntu-latest
     timeout-minutes: 240
     permissions:
@@ -162,13 +162,24 @@ jobs:
           api="repos/$GITHUB_REPOSITORY/actions"
           # its status, how it ended, and whether the Mac's job has a Mac
           look() { gh api "$api/runs/$run/jobs" --jq '.jobs[0] | "\(.status) \(.conclusion)"' || echo unknown; }
+          mended=
           while [ "$SECONDS" -lt $((MINUTES * 60)) ]; do
             run=$(gh api -X POST "$api/workflows/mac-app.yml/dispatches" -f ref="$GITHUB_REF_NAME" -F return_run_details=true \
               -f "inputs[sha]=$FOLIO_SHA" -f "inputs[version]=$FOLIO_VERSION" -f "inputs[parts]=$PARTS" --jq .workflow_run_id) || { sleep 30; continue; }
             for _ in $(seq 6); do sleep 10; state=$(look); [[ "$state" = queued* || "$state" = unknown || "$state" = null* ]] || break; done
             if [[ "$state" = in_progress* || "$state" = completed* ]]; then
               echo "A Mac has it: https://github.com/$GITHUB_REPOSITORY/actions/runs/$run"
-              until [[ "$state" = completed* ]]; do sleep 10; state=$(look); done
+              until [[ "$state" = completed* ]]; do
+                sleep 10; state=$(look)
+                # what was compiling ahead stopped (a machine of GitHub's gave up): once more, what is missing only
+                if [ "$PARTS" != "$GITHUB_RUN_ID" ] && [ -z "$mended" ]; then
+                  ended=$(gh api "$api/runs/$PARTS" --jq 'select(.status == "completed") | .conclusion' || true)
+                  [[ "$ended" = failure || "$ended" = cancelled ]] || continue
+                  echo "Run $PARTS: $ended. What is missing is compiled again"
+                  gh api -X POST "$api/runs/$PARTS/rerun-failed-jobs" --silent || true
+                  mended=yes
+                fi
+              done
               [ "$state" = "completed success" ] || { echo "::error::The Mac app was not made ($state)"; exit 1; }
               echo "run=$run" >> "$GITHUB_OUTPUT"; exit 0
             fi

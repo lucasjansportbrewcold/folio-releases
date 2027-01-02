@@ -2,8 +2,9 @@
 # The source of truth is apps/desktop/release/mac-app.yml in the private repository agentic-office;
 # copy a change by hand, like build.yml.
 #
-# The part of the Mac app only a Mac can do, some five minutes: link what Linux machines compiled (mac.yml,
-# which asks for this and publishes the result), make the app, start it, and sign the update.
+# The part of the Mac app only a Mac can do, some three minutes: link what Linux machines compiled (mac.yml,
+# which asks for this and publishes the result), make the app, start it, and sign the update. It is asked for
+# while those are still compiling: the Mac makes everything else ready and waits for them.
 # Never on an Intel Mac, though one is free sooner: there it all takes several times as long.
 name: Put the Mac app of Ambo together
 run-name: Ambo ${{ inputs.version }} on a Mac
@@ -18,7 +19,7 @@ on:
         description: Version (like 0.1.57)
         required: true
       parts:
-        description: The run of mac.yml whose Linux machines compiled it
+        description: The run of mac.yml whose Linux machines compile it
         required: true
 
 permissions:
@@ -74,6 +75,8 @@ jobs:
           lipo apps/desktop/dist/node/node -verify_arch arm64 x86_64
           apps/desktop/dist/node/node --version
 
+      # they can still be at it: each part is taken as soon as it is there, all at once (one after the other took
+      # up to two minutes)
       - name: What the Linux machines compiled
         env:
           GH_TOKEN: ${{ github.token }}
@@ -81,18 +84,33 @@ jobs:
           PARTS: ${{ inputs.parts }}
         run: |
           run="repos/$GITHUB_REPOSITORY/actions/runs/$PARTS"
-          for kind in aarch64 x86_64; do
-            for product in server print app; do
-              part="$product-$kind"
-              id=$(gh api "$run/artifacts?name=mac-part-$part" --jq '.artifacts[0].id // ""')
-              [ -n "$id" ] || { echo "::error::$part was not compiled in run $PARTS"; exit 1; }
-              gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/part.zip"
-              unzip -q -o "$RUNNER_TEMP/part.zip" -d "$RUNNER_TEMP/sealed"
-              mkdir -p "$RUNNER_TEMP/link/$kind"
-              (cd "$RUNNER_TEMP/link/$kind" && "$GITHUB_WORKSPACE/apps/desktop/release/windows/sealed.sh" open "$RUNNER_TEMP/sealed/$part")
-              echo "$part is here"
+          get() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$2/zip" > "$RUNNER_TEMP/$1.zip"
+            unzip -q -o "$RUNNER_TEMP/$1.zip" -d "$RUNNER_TEMP/sealed"
+            mkdir -p "$RUNNER_TEMP/link/${1##*-}"
+            (cd "$RUNNER_TEMP/link/${1##*-}" && "$GITHUB_WORKSPACE/apps/desktop/release/windows/sealed.sh" open "$RUNNER_TEMP/sealed/$1")
+            rm "$RUNNER_TEMP/$1.zip" "$RUNNER_TEMP/sealed/$1"
+            echo "$1 is here after $SECONDS s"
+          }
+          missing="server-aarch64 print-aarch64 app-aarch64 server-x86_64 print-x86_64 app-x86_64"
+          getting= red=0
+          while true; do
+            there=$(gh api "$run/artifacts?per_page=100" --jq '.artifacts | sort_by(.created_at) | reverse | .[] | "\(.name) \(.id)"') || there=
+            left=
+            for part in $missing; do
+              id=$(awk -v name="mac-part-$part" '$1 == name { print $2; exit }' <<< "$there")
+              if [ -n "$id" ]; then get "$part" "$id" & getting="$getting $!"; else left="$left $part"; fi
             done
+            missing=$left
+            [ -n "$missing" ] || break
+            # one that stopped is started again (mac.yml), so not at once
+            stopped=$(gh api "$run/jobs?per_page=100" --jq '.jobs[] | select((.name | startswith("rust (")) and .status == "completed" and .conclusion != "success") | .name') || stopped=
+            if [ -n "$stopped" ]; then red=$((red + 1)); else red=0; fi
+            [ "$red" -lt 18 ] || { echo "::error::not compiled in run $PARTS: $stopped"; exit 1; }
+            [ "$SECONDS" -lt 1800 ] || { echo "::error::still not there from run $PARTS:$missing"; exit 1; }
+            echo "Waiting for$missing"; sleep 10
           done
+          for one in $getting; do wait "$one"; done
 
       - name: Put the programs together
         run: |
